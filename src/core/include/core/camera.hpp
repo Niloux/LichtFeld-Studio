@@ -160,6 +160,7 @@ namespace lfs::core {
 
         const Tensor& R() const { return _R; }
         const Tensor& T() const { return _T; }
+        [[nodiscard]] std::uint64_t pose_version() const noexcept { return _pose_version; }
 
         Tensor K() const;
 
@@ -303,6 +304,7 @@ namespace lfs::core {
         // Moves only the device transform (float [16], row-major) and position (float [3]), ordered on `stream`
         // without a host sync. R() and T() keep the previous pose until set_pose.
         void set_device_pose(const float* w2c, const float* cam_position, cudaStream_t stream);
+        void sync_pose_to_stream(cudaStream_t stream);
 
         void precompute_undistortion(float blank_pixels = 0.0f);
         enum class UndistortDestination { Calibration,
@@ -322,6 +324,7 @@ namespace lfs::core {
         const std::optional<RollingShutterMotion>& rolling_shutter() const noexcept { return _rolling_shutter; }
         void set_rolling_shutter(std::optional<RollingShutterMotion> motion) noexcept {
             _rolling_shutter = motion;
+            ++_pose_version;
         }
 
     private:
@@ -340,6 +343,7 @@ namespace lfs::core {
         // redundancy with _world_view_transform, but save calculation and passing from GPU 2 CPU
         Tensor _R;
         Tensor _T;
+        std::uint64_t _pose_version = 1;
 
         Tensor _radial_distortion;
         Tensor _tangential_distortion;

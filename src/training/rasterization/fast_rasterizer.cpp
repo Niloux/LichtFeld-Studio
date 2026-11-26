@@ -58,6 +58,7 @@ namespace lfs::training {
             dst.screen_share_n = src.screen_share_n;
             dst.screen_share_limit = src.screen_share_limit;
             dst.screen_share_penalty = src.screen_share_penalty;
+            dst.sr_seed = src.sr_seed;
             return dst;
         };
         fused_adam.enabled = optimizer_fused.enabled;
@@ -920,6 +921,12 @@ namespace lfs::training {
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
         const auto shN = backward_shN_bind(gaussian_model, ctx);
+        const void* const fastgs_edge_weight_map =
+            fused_extra_gradients.edge_weight_map_f16
+                ? fused_extra_gradients.edge_weight_map_f16
+                : static_cast<const void*>(fused_extra_gradients.edge_weight_map);
+        const bool fastgs_edge_weight_fp16 =
+            fused_extra_gradients.edge_weight_map_f16 != nullptr;
         auto backward_result = fast_lfs::rasterization::backward_raw(
             densification_rows.weight,
             densification_rows.error,
@@ -956,9 +963,10 @@ namespace lfs::training {
             shN.bounds,
             shN.n_cells,
             shN.bits,
-            fused_extra_gradients.edge_weight_map,
+            fastgs_edge_weight_map,
             fused_extra_gradients.edge_score_out,
-            variance);
+            variance,
+            fastgs_edge_weight_fp16);
 
         ctx.mark_forward_context_released();
         for (size_t i = 0; i < captured_count; ++i)

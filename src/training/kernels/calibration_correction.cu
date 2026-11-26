@@ -6,6 +6,7 @@
 #include "lfs/kernels/ssim.cuh"
 #include "normal_loss.hpp"
 #include <algorithm>
+#include <cuda_fp16.h>
 
 namespace lfs::training {
     using namespace core;
@@ -83,40 +84,68 @@ namespace lfs::training {
             const void* mask;
             void* out_mask;
             bool mask_float;
-            const float* structure;
+            const void* structure;
+            bool structure_u8 = false;
             float* out_structure;
-            const float* edge;
+            const void* edge;
+            bool edge_fp16 = false;
             float* out_edge;
             const float *alpha, *background, *stable_background;
             bool background_image;
             float* stable;
         };
-        __device__ float linear(const float* src, Tile t, Source s) {
+        template <typename T>
+        __device__ __forceinline__ float decode_map_tap(const T v) {
+            if constexpr (std::is_same_v<T, __half>)
+                return __half2float(v);
+            else if constexpr (std::is_same_v<T, uint8_t>)
+                return static_cast<float>(v) * (4.0f / 255.0f);
+            else
+                return v;
+        }
+        template <typename T>
+        __device__ float linear(const T* src, Tile t, Source s) {
             const int x1 = column(t, s.x + 1), y1 = line(t, s.y + 1);
-            const float top = (1 - s.u) * src[s.y * t.width + s.x] + s.u * src[s.y * t.width + x1];
-            const float bottom = (1 - s.u) * src[y1 * t.width + s.x] + s.u * src[y1 * t.width + x1];
+            const float top = (1 - s.u) * decode_map_tap(src[s.y * t.width + s.x]) +
+                              s.u * decode_map_tap(src[s.y * t.width + x1]);
+            const float bottom = (1 - s.u) * decode_map_tap(src[y1 * t.width + s.x]) +
+                                 s.u * decode_map_tap(src[y1 * t.width + x1]);
             return (1 - s.v) * top + s.v * bottom;
         }
         // Catmull-Rom through the 4 x 4 taps, clamped to the range of the 2 x 2 cell around the sample: past a hard
         // edge the spline overshoots to values that no render can match.
         template <class Read>
-        __device__ float sample_cubic(Source s, Tile t, Read read) {
+        __device__ __forceinline__ float sample_cubic(Source s, Tile t, Read read) {
             if (s.u == 0 && s.v == 0)
                 return read(s.y * t.width + s.x);
-            float taps[4][4], lines[4];
+            const int x0 = column(t, s.x - 1);
+            const int x1 = column(t, s.x);
+            const int x2 = column(t, s.x + 1);
+            const int x3 = column(t, s.x + 2);
+            float lines[4];
+            float low = 0.0f;
+            float high = 0.0f;
+#pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int row = line(t, s.y + j - 1) * t.width;
-                for (int k = 0; k < 4; ++k)
-                    taps[j][k] = read(row + column(t, s.x + k - 1));
-                lines[j] = cubic(taps[j][0], taps[j][1], taps[j][2], taps[j][3], s.u);
+                const float t0 = read(row + x0);
+                const float t1 = read(row + x1);
+                const float t2 = read(row + x2);
+                const float t3 = read(row + x3);
+                if (j == 1) {
+                    low = fminf(t1, t2);
+                    high = fmaxf(t1, t2);
+                } else if (j == 2) {
+                    low = fminf(low, fminf(t1, t2));
+                    high = fmaxf(high, fmaxf(t1, t2));
+                }
+                lines[j] = cubic(t0, t1, t2, t3, s.u);
             }
             const float value = cubic(lines[0], lines[1], lines[2], lines[3], s.v);
-            const float low = fminf(fminf(taps[1][1], taps[1][2]), fminf(taps[2][1], taps[2][2]));
-            const float high = fmaxf(fmaxf(taps[1][1], taps[1][2]), fmaxf(taps[2][1], taps[2][2]));
             return fminf(fmaxf(value, low), high);
         }
         template <class Pixel>
-        __global__ void sample(Tile t, const Pixel* src, const float* render, const float2* row, float* output, Maps maps) {
+        __global__ __launch_bounds__(256, 3) void sample(Tile t, const Pixel* src, const float* render, const float2* row, float* output, Maps maps) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             if (a >= n)
                 return;
@@ -155,9 +184,13 @@ namespace lfs::training {
                     static_cast<uint8_t*>(maps.out_mask)[a] = valid ? static_cast<const uint8_t*>(maps.mask)[q] : 0;
             }
             if (maps.structure)
-                maps.out_structure[a] = valid ? linear(maps.structure, t, s) : 0;
+                maps.out_structure[a] = valid ? (maps.structure_u8 ? linear(static_cast<const uint8_t*>(maps.structure), t, s)
+                                                                   : linear(static_cast<const float*>(maps.structure), t, s))
+                                              : 0;
             if (maps.edge)
-                maps.out_edge[a] = valid ? linear(maps.edge, t, s) : 0;
+                maps.out_edge[a] = valid ? (maps.edge_fp16 ? linear(static_cast<const __half*>(maps.edge), t, s)
+                                                           : linear(static_cast<const float*>(maps.edge), t, s))
+                                         : 0;
         }
 
         __global__ void clear_outside_tile(Tile t, const float2* row, float* grad) {
@@ -423,15 +456,19 @@ namespace lfs::training {
             maps.mask_float = mask.dtype() == DataType::Float32;
         }
         if (structure.is_valid()) {
+            LFS_ASSERT(structure.dtype() == DataType::Float32 || structure.dtype() == DataType::UInt8);
             structure.sync_to_stream(stream);
             reserve(structure_, {h, w});
-            maps.structure = structure.ptr<float>();
+            maps.structure = structure.data_ptr();
+            maps.structure_u8 = structure.dtype() == DataType::UInt8;
             maps.out_structure = structure_.ptr<float>();
         }
         if (edge.is_valid()) {
+            LFS_ASSERT(edge.dtype() == DataType::Float32 || edge.dtype() == DataType::Float16);
             edge.sync_to_stream(stream);
             reserve(edge_, {h, w});
-            maps.edge = edge.ptr<float>();
+            maps.edge = edge.data_ptr();
+            maps.edge_fp16 = edge.dtype() == DataType::Float16;
             maps.out_edge = edge_.ptr<float>();
         }
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot * points;

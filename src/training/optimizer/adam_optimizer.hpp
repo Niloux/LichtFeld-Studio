@@ -53,6 +53,7 @@ namespace lfs::training {
         //   joint_bounds holds float4 per 256-splat block.
         lfs::core::Tensor exp_avg;
         lfs::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
+        lfs::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 256-splat block
         int joint_bits = 0;             // 0=legacy, 8=SH, 16=non-SH
         int64_t step_count = 0;
         size_t capacity = 0; // Primitive rows, or float-layout cells for SH-rest (never packed bytes)
@@ -103,6 +104,15 @@ namespace lfs::training {
         int screen_share_n = 0;
         float screen_share_limit = 0.0f;
         float screen_share_penalty = 0.0f;
+        uint32_t sr_seed = 0;
+    };
+
+    struct GutRegularizationConfig {
+        const float* blend_peak = nullptr;
+        float log_scale_weight = 0.0f;
+        float erank_weight = 0.0f;
+        float flatten_weight = 0.0f;
+        float dc_weight = 0.0f;
     };
 
     struct FastGSFusedAdamState {
@@ -135,6 +145,7 @@ namespace lfs::training {
 
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);
+        void flush_lazy_steps();
         FastGSFusedAdamState prepare_fastgs_fused_adam(int iteration, cudaStream_t execution_stream = nullptr);
         void commit_fastgs_fused_adam(int iteration);
         void set_frozen_mask(lfs::core::Tensor mask);
@@ -145,6 +156,10 @@ namespace lfs::training {
             sh_rest_reg_weight_ = weight;
             sh_rest_reg_loss_out_ = loss_out;
         }
+        [[nodiscard]] bool can_fuse_gut_shN(int iteration) const;
+        bool step_gut_fused_shN(int iteration, const float* v_colors, const float* dirs,
+                                int color_stride, cudaStream_t stream);
+        void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
         void set_crop_damping_mask(lfs::core::Tensor mask);
         // Rows whose refine, sampling and keep scores are scaled by cropbox_lr_scale.
         void set_crop_score_mask(lfs::core::Tensor mask);
@@ -190,6 +205,7 @@ namespace lfs::training {
         void allocate_gradients();
         void allocate_gradients(size_t capacity);
         void zero_grad(int iteration);
+        void release_grad(ParamType type);
         lfs::core::Tensor& get_grad(ParamType type);
 
         // Learning rate
@@ -279,6 +295,10 @@ namespace lfs::training {
         bool collect_projected_screen_share_ = false;
         int64_t fused_step_iteration_ = -1;
         bool last_step_zeroed_gradients_ = false;
+        int64_t fused_shN_iteration_ = -1;
+        uint8_t zeroed_in_step_mask_ = 0;
+        bool has_lazy_pending_ = false;
+        GutRegularizationConfig gut_reg_{};
 
         lfs::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;

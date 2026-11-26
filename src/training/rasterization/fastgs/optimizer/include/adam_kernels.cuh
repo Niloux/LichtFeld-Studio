@@ -6,6 +6,7 @@
 
 #include "adam_api.h"
 #include "lfs/core/warp_reduce.cuh"
+#include "lfs/training/effective_rank.cuh"
 #include "lfs/training/joint_adam_codec.cuh"
 #include "lfs/training/mean_step_scale.cuh"
 #include "lfs/training/ray_depth_step.cuh"
@@ -49,7 +50,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float* screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
-        const float screen_share_penalty) {
+        const float screen_share_penalty,
+        const uint32_t sr_seed = 0u) {
         using C = lfs::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
@@ -89,7 +91,10 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta2_comp = 1.0f - beta2;
 
         if (in_range) {
-            for (int i = 0; i < row; ++i) {
+#pragma unroll
+            for (int i = 0; i < kMaxAttr; ++i) {
+                if (i >= row)
+                    break;
                 const int64_t cell = static_cast<int64_t>(prim) * n_attr + i;
                 const float2 mv = C::decode_g1g2(packed, cell, old_mm);
                 float m = mv.x;
@@ -143,9 +148,12 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
 
         if (in_range) {
-            for (int i = 0; i < row; ++i) {
-                C::encode_us(packed, static_cast<int64_t>(prim) * n_attr + i,
-                             us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s);
+#pragma unroll
+            for (int i = 0; i < kMaxAttr; ++i) {
+                if (i >= row)
+                    break;
+                C::encode_us_sr(packed, static_cast<int64_t>(prim) * n_attr + i,
+                                us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
             }
         }
     }
@@ -170,26 +178,80 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float* screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
-        const float screen_share_penalty) {
+        const float screen_share_penalty,
+        const GutRegularizationArgs gut_reg = {},
+        const bool flush_only = false) {
         using C = lfs::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        constexpr int kMaxAttr = 16;
+        constexpr int kMaxAttr = 4;
 
         const int e = static_cast<int>(blockIdx.y);
         const JointContiguousBatchEntry& ent = batch.entries[e];
         float* const param = ent.param;
         uint8_t* const packed = ent.packed;
         float* const bounds = ent.bounds;
-        const float* const param_grad = ent.grad;
+        float* const param_grad = ent.grad;
         const int n_prims = ent.n_prims;
         const int n_attr = ent.n_attr;
         const float lr = ent.lr;
         const float bias_correction1_rcp = ent.bias_correction1_rcp;
         const float bias_correction2_sqrt_rcp = ent.bias_correction2_sqrt_rcp;
+        const uint32_t sr_seed = ent.sr_seed;
 
-        const int prim = static_cast<int>(blockIdx.x) * kBS + static_cast<int>(threadIdx.x);
-        const bool in_range = prim < n_prims && n_attr > 0;
+        const int bidx = static_cast<int>(blockIdx.x);
+        if (bidx * kBS >= n_prims || n_attr <= 0) {
+            return;
+        }
+        const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
+        const bool in_range = prim < n_prims;
+
+        const int last_step = (ent.lazy_step != nullptr) ? ent.lazy_step[bidx] : (ent.step_count - 1);
+        if (flush_only) {
+            if (ent.lazy_step == nullptr || last_step >= ent.step_count) {
+                return;
+            }
+        } else if (ent.allow_lazy && ent.lazy_step != nullptr) {
+            bool prim_active = false;
+            if (in_range) {
+                if (ent.check_grad_for_active && param_grad != nullptr) {
+#pragma unroll
+                    for (int i = 0; i < kMaxAttr; ++i) {
+                        if (i >= n_attr)
+                            break;
+                        if (param_grad[static_cast<int64_t>(prim) * n_attr + i] != 0.0f) {
+                            prim_active = true;
+                        }
+                    }
+                } else if (gut_reg.blend_peak != nullptr) {
+                    prim_active = gut_reg.blend_peak[prim] > 0.0f;
+                }
+                if (!prim_active && ent.apply_screen_share && screen_share_max != nullptr &&
+                    prim < screen_share_n && screen_share_max[prim] > screen_share_limit) {
+                    prim_active = true;
+                }
+            }
+            if (!__syncthreads_or(prim_active)) {
+                return;
+            }
+        }
+
+        const int gap = (ent.lazy_step != nullptr)
+                            ? max(0, flush_only ? (ent.step_count - last_step) : ((ent.step_count - 1) - last_step))
+                            : 0;
+        float catchup_b1 = 1.0f;
+        float catchup_b2 = 1.0f;
+        float catchup_geom = 0.0f;
+        if (gap > 0) {
+            const float gf = static_cast<float>(gap);
+            catchup_b1 = powf(beta1, gf);
+            catchup_b2 = powf(beta2, gf);
+            const float rho = beta1 * rsqrtf(beta2);
+            const float one_minus_rho = 1.0f - rho;
+            catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
+                               ? (rho * (1.0f - powf(rho, gf)) / one_minus_rho)
+                               : gf;
+        }
 
         float row_lr = lr;
         bool apply_step = in_range;
@@ -221,7 +283,6 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
-        const int bidx = static_cast<int>(blockIdx.x);
         const float4 old_mm = (bounds != nullptr)
                                   ? *reinterpret_cast<const float4*>(bounds + 4 * bidx)
                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -236,24 +297,83 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta2_comp = 1.0f - beta2;
 
         if (in_range) {
-            for (int i = 0; i < row; ++i) {
+            float extra_grad[3] = {0.0f, 0.0f, 0.0f};
+            if (!flush_only && ent.apply_gut_scale_reg && n_attr == 3) {
+                const bool apply_shape = !gut_reg.blend_peak || gut_reg.blend_peak[prim] > 0.0f;
+                if (apply_shape) {
+                    const float s0 = param[3 * prim + 0];
+                    const float s1 = param[3 * prim + 1];
+                    const float s2 = param[3 * prim + 2];
+                    if (gut_reg.log_scale_weight > 0.0f) {
+                        const float coef = gut_reg.log_scale_weight / (3.0f * static_cast<float>(n_prims));
+                        if (s0 > -40.0f)
+                            extra_grad[0] += coef;
+                        if (s1 > -40.0f)
+                            extra_grad[1] += coef;
+                        if (s2 > -40.0f)
+                            extra_grad[2] += coef;
+                    }
+                    if (gut_reg.erank_weight > 0.0f) {
+                        const auto pen = lfs::training::effective_rank_penalty(s0, s1, s2);
+                        const float coef = gut_reg.erank_weight / static_cast<float>(n_prims);
+                        for (int axis = 0; axis < 3; ++axis)
+                            extra_grad[axis] += coef * pen.gradient[axis];
+                    }
+                    if (gut_reg.flatten_weight > 0.0f) {
+                        const int min_a = (s0 <= s1 && s0 <= s2) ? 0 : (s1 <= s2 ? 1 : 2);
+                        const float s_min = (min_a == 0) ? s0 : (min_a == 1 ? s1 : s2);
+                        extra_grad[min_a] += gut_reg.flatten_weight * expf(s_min) / static_cast<float>(n_prims);
+                    }
+                }
+            }
+            if (!flush_only && ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
+                constexpr float kSh0 = 0.28209479177387814f;
+                const float limit = 0.5f / kSh0;
+                const float dc_scale = 2.0f * gut_reg.dc_weight / 3.0f;
+                for (int c = 0; c < 3; ++c) {
+                    const float v = param[3 * prim + c];
+                    const float delta = v > limit ? (v - limit) : (v < -limit ? (v + limit) : 0.0f);
+                    extra_grad[c] += dc_scale * delta;
+                }
+            }
+
+#pragma unroll
+            for (int i = 0; i < kMaxAttr; ++i) {
+                if (i >= row)
+                    break;
                 const int64_t cell = static_cast<int64_t>(prim) * n_attr + i;
-                const float2 mv = C::decode_g1g2(packed, cell, old_mm);
+                float2 mv = C::decode_g1g2(packed, cell, old_mm);
+                if (gap > 0) {
+                    if (apply_step && mv.x != 0.0f) {
+                        const float denom_c = sqrtf(mv.y) * bias_correction2_sqrt_rcp + eps;
+                        param[cell] -= (step_size * catchup_geom) * mv.x / denom_c;
+                    }
+                    mv.x *= catchup_b1;
+                    mv.y *= catchup_b2;
+                }
                 float m = mv.x;
                 float v = mv.y;
-                if (apply_step) {
-                    float grad = param_grad[static_cast<int64_t>(prim) * n_attr + i];
-                    float hinge = 0.0f;
-                    if (ent.apply_screen_share && screen_share_max != nullptr &&
-                        prim < screen_share_n) {
-                        hinge = lfs::training::screen_share_hinge_extra_grad(
-                            screen_share_max[prim], screen_share_limit, screen_share_penalty,
-                            mv.y, bias_correction2_sqrt_rcp, eps);
+                if (!flush_only && param_grad != nullptr) {
+                    float grad = param_grad[cell];
+                    if (ent.zero_grad && grad != 0.0f) {
+                        param_grad[cell] = 0.0f;
                     }
-                    m = beta1 * mv.x + beta1_comp * (grad + hinge);
-                    v = beta2 * mv.y + beta2_comp * grad * grad;
-                    const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                    param[static_cast<int64_t>(prim) * n_attr + i] -= step_size * m / denom;
+                    if (apply_step) {
+                        if (i < 3) {
+                            grad += extra_grad[i];
+                        }
+                        float hinge = 0.0f;
+                        if (ent.apply_screen_share && screen_share_max != nullptr &&
+                            prim < screen_share_n) {
+                            hinge = lfs::training::screen_share_hinge_extra_grad(
+                                screen_share_max[prim], screen_share_limit, screen_share_penalty,
+                                mv.y, bias_correction2_sqrt_rcp, eps);
+                        }
+                        m = beta1 * mv.x + beta1_comp * (grad + hinge);
+                        v = beta2 * mv.y + beta2_comp * grad * grad;
+                        const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
+                        param[cell] -= step_size * m / denom;
+                    }
                 }
                 const float2 prim_us = C::g1g2_to_us(m, v);
                 us_u[i] = prim_us.x;
@@ -284,6 +404,9 @@ namespace fast_lfs::optimizer::kernels::adam {
             if (bounds != nullptr) {
                 *reinterpret_cast<float4*>(bounds + 4 * bidx) = nb;
             }
+            if (ent.lazy_step != nullptr) {
+                ent.lazy_step[bidx] = ent.step_count;
+            }
         }
         __syncthreads();
         const float4 new_mm = sm_bounds;
@@ -291,9 +414,12 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
 
         if (in_range) {
-            for (int i = 0; i < row; ++i) {
-                C::encode_us(packed, static_cast<int64_t>(prim) * n_attr + i,
-                             us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s);
+#pragma unroll
+            for (int i = 0; i < kMaxAttr; ++i) {
+                if (i >= row)
+                    break;
+                C::encode_us_sr(packed, static_cast<int64_t>(prim) * n_attr + i,
+                                us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
             }
         }
     }

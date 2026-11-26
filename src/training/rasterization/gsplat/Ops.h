@@ -99,12 +99,14 @@ namespace gsplat_lfs {
     //=========================================================================
 
     struct IntersectTileResult {
-        int32_t* tiles_per_gauss; // [C, N] - output buffer provided by caller
-        int64_t* isect_ids;       // [n_sort] sorted keys (sentinel-padded)
-        int32_t* flatten_ids;     // [n_sort] sorted ids (sentinel-padded)
-        int64_t n_isects;         // Exact count, including an over-budget count-only result
-        int32_t n_sort;           // Sorted key count (high-water capacity)
-        bool sub_tile_masks;      // Keys hold sub-tile masks in place of depths
+        int32_t* tiles_per_gauss;        // [C, N] - output buffer provided by caller
+        int64_t* isect_ids;              // [n_sort] sorted keys (sentinel-padded)
+        uint32_t* isect_keys32 = nullptr;// [n_sort] optional 32-bit packed keys
+        int32_t* flatten_ids;            // [n_sort] sorted ids (sentinel-padded)
+        int64_t n_isects;                // Exact count, including an over-budget count-only result
+        int32_t n_sort;                  // Sorted key count (high-water capacity)
+        bool sub_tile_masks;             // Keys hold sub-tile masks in place of depths
+        const int32_t* tile_order = nullptr; // [n_tiles] optional descending LPT tile order
     };
 
     // Called with a pair list that is sorted and has tile offsets but whose count the host has
@@ -292,6 +294,20 @@ namespace gsplat_lfs {
         [[nodiscard]] bool enabled() const { return weight > 0.0f && render_colors != nullptr; }
     };
 
+    struct RenderGradPlanes {
+        const float* v_rgb = nullptr;      // [3, H, W] CHW
+        const float* v_depth = nullptr;    // [1, H, W]
+        const float* v_normal = nullptr;   // [3, H, W] CHW
+        const float* v_depth_sq = nullptr; // [1, H, W]
+
+#ifdef __CUDACC__
+        __host__ __device__
+#endif
+        [[nodiscard]] bool enabled() const {
+            return v_rgb != nullptr || v_depth != nullptr || v_normal != nullptr || v_depth_sq != nullptr;
+        }
+    };
+
     void rasterize_to_pixels_from_world_3dgs_bwd(
         // Gaussian parameters
         const float* means,       // [N, 3]
@@ -341,12 +357,14 @@ namespace gsplat_lfs {
         float* densification_weight,          // [N] or nullptr
         float* densification_error,           // [N] or nullptr
         const float* densification_error_map, // [H, W] or nullptr
-        const float* edge_weight_map,         // [H, W] or nullptr
+        const void* edge_weight_map,          // [H, W] Float32 or Float16 or nullptr
         float* edge_score_out,                // [N] or nullptr
         cudaStream_t stream = nullptr, TileRange tiles = {},
         const ScreenFootprint& footprint = {},
         const ColorVarianceRender& color_variance = {},
-        float* blend_peak_out = nullptr);
+        float* blend_peak_out = nullptr,
+        const RenderGradPlanes& grad_planes = {},
+        bool edge_weight_fp16 = false);
 
     //=========================================================================
     // High-level API: Fully fused rasterization with SH evaluation
@@ -368,12 +386,14 @@ namespace gsplat_lfs {
         float* compensations;     // [C, N] optional (can be nullptr)
         float* dilations;         // [C, N] optional (can be nullptr)
         // Borrowed from TLS high-water isect cache — do NOT cudaFree.
-        int64_t* isect_ids;   // [n_isects]
-        int32_t* flatten_ids; // [n_sort]
+        int64_t* isect_ids;                  // [n_isects]
+        uint32_t* isect_keys32 = nullptr;    // [n_sort] optional 32-bit packed keys
+        int32_t* flatten_ids;                // [n_sort]
         int64_t n_isects;
         int32_t n_sort = 0;
-        bool sub_tile_masks = false;    // isect_ids hold sub-tile masks in place of depths
-        std::vector<TileBatch> batches; // Empty on the ordinary single-batch path
+        bool sub_tile_masks = false;         // isect_ids/isect_keys32 hold sub-tile masks
+        const int32_t* tile_order = nullptr; // [n_tiles] optional LPT tile order
+        std::vector<TileBatch> batches;      // Empty on the ordinary single-batch path
     };
 
     void rasterize_from_world_with_sh_fwd(
@@ -422,7 +442,8 @@ namespace gsplat_lfs {
         const float* reference_viewmats = nullptr,
         float* median_depth = nullptr,
         // [C, tile_height, tile_width] live sub-tile bits; pairs only reach those sub-tiles.
-        const uint32_t* tile_sub_masks = nullptr);
+        const uint32_t* tile_sub_masks = nullptr,
+        const float* cached_unit_rays = nullptr);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -485,7 +506,7 @@ namespace gsplat_lfs {
         float* densification_weight,          // [N] or nullptr
         float* densification_error,           // [N] or nullptr
         const float* densification_error_map, // [H, W] or nullptr
-        const float* edge_weight_map,         // [H, W] or nullptr
+        const void* edge_weight_map,          // [H, W] Float32 or Float16 or nullptr
         float* edge_score_out,                // [N] or nullptr
         cudaStream_t stream = nullptr,
         const std::vector<TileBatch>& batches = {}, int32_t* tiles_per_gauss = nullptr,
@@ -495,6 +516,12 @@ namespace gsplat_lfs {
         const uint32_t* tile_sub_masks = nullptr,  // the forward's, so tile batches re-cull alike
         const ColorVarianceRender& color_variance = {},
         float* blend_peak_out = nullptr,
-        float* color_grad_workspace = nullptr); // [C, N, channels]
+        float* color_grad_workspace = nullptr, // [C, N, channels]
+        const float* cached_unit_rays = nullptr,
+        const RenderGradPlanes& grad_planes = {},
+        const std::function<void(const float*, const float*, uint32_t, cudaStream_t)>& on_sh_colors_ready = {},
+        const uint32_t* tile_keys32 = nullptr,
+        bool edge_weight_fp16 = false,
+        const int32_t* tile_order = nullptr);
 
 } // namespace gsplat_lfs

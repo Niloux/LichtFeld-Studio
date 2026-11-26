@@ -8,11 +8,14 @@
  * optimizer-step trajectory error vs fp32 reference (joint <= legacy).
  */
 
+#include "adam_api.h"
+#include "core/tensor.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <random>
 #include <vector>
@@ -288,4 +291,211 @@ TEST(JointAdamCodecTest, OptimBpsConstantsMatchFootprint) {
     EXPECT_EQ(kOptimBpsLegacySh3, 172u);
     EXPECT_EQ(kOptimBpsJointSh3, 152u); // LFS swizzled SH pad: 48 cells × 2 B
     EXPECT_LT(kOptimBpsJointSh3, kOptimBpsLegacySh3);
+}
+
+TEST(JointAdamCodecTest, StochasticRoundingTracksDecayAndPreservesEndpoints) {
+    // 8-bit log_s under repeated zero-gradient decay (beta2 = 0.999) stalls under
+    // round-to-nearest once per-step change < 0.5 bin, whereas SR remains unbiased.
+    constexpr int kCells = 256;
+    constexpr int kSteps = 500;
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+
+    // Pin the min and max anchor cells so the block bounds stay realistic while
+    // interior decaying cells have per-step deltas smaller than half an 8-bit bin.
+    std::vector<float> ref_m(kCells, 0.0f);
+    std::vector<float> ref_v(kCells, 0.0f);
+    for (int i = 0; i < kCells; ++i) {
+        const float s = 1e-4f + 1e-2f * static_cast<float>(i) / static_cast<float>(kCells - 1);
+        ref_m[i] = (i % 2 == 0 ? 0.02f : -0.02f) * (1.0f + 0.01f * static_cast<float>(i));
+        ref_v[i] = s * s;
+    }
+    auto run_decay_step = [&](std::vector<uint8_t>& packed, float bounds[4],
+                              std::vector<float>& ref_m_local, std::vector<float>& ref_v_local,
+                              const uint32_t seed) {
+        std::vector<float> u(kCells), s(kCells);
+        float umin = 1e30f, umax = -1e30f, smin = 1e30f, smax = -1e30f;
+        for (int i = 0; i < kCells; ++i) {
+            float m = 0.0f, v = 0.0f;
+            Codec8::decode_g1g2(packed.data(), i, bounds[0], bounds[1], bounds[2], bounds[3], m, v);
+            if (i != 0 && i != kCells - 1) {
+                m *= kBeta1;
+                v *= kBeta2;
+            }
+            Codec8::g1g2_to_us(m, v, u[i], s[i]);
+            umin = std::min(umin, u[i]);
+            umax = std::max(umax, u[i]);
+            smin = std::min(smin, s[i]);
+            smax = std::max(smax, s[i]);
+        }
+        bounds[0] = umin;
+        bounds[1] = umax;
+        bounds[2] = smin;
+        bounds[3] = smax;
+        for (int i = 0; i < kCells; ++i) {
+            Codec8::encode_us_sr(packed.data(), i, u[i], s[i], umin, umax, smin, smax, seed);
+            if (i != 0 && i != kCells - 1) {
+                ref_m_local[i] *= kBeta1;
+                ref_v_local[i] *= kBeta2;
+            }
+        }
+    };
+
+    auto init_packed = [&](std::vector<uint8_t>& packed, float bounds[4]) {
+        Codec8::reduce_bounds(ref_m.data(), ref_v.data(), kCells, bounds);
+        packed.assign(kCells * Codec8::kBytesPerCell, 0);
+        for (int i = 0; i < kCells; ++i) {
+            Codec8::encode_g1g2(packed.data(), i, ref_m[i], ref_v[i], bounds[0], bounds[1], bounds[2], bounds[3]);
+        }
+    };
+
+    std::vector<uint8_t> packed_sr, packed_rtn;
+    float bounds_sr[4], bounds_rtn[4];
+    init_packed(packed_sr, bounds_sr);
+    init_packed(packed_rtn, bounds_rtn);
+
+    std::vector<float> ref_m_sr = ref_m, ref_v_sr = ref_v;
+    std::vector<float> ref_m_rtn = ref_m, ref_v_rtn = ref_v;
+    for (int step = 1; step <= kSteps; ++step) {
+        run_decay_step(packed_sr, bounds_sr, ref_m_sr, ref_v_sr, static_cast<uint32_t>(step));
+        run_decay_step(packed_rtn, bounds_rtn, ref_m_rtn, ref_v_rtn, 0u);
+    }
+
+    double sum_ref = 0.0, sum_sr = 0.0, sum_rtn = 0.0;
+    for (int i = 1; i < kCells - 1; ++i) {
+        float m, v;
+        Codec8::decode_g1g2(packed_sr.data(), i, bounds_sr[0], bounds_sr[1], bounds_sr[2], bounds_sr[3], m, v);
+        sum_ref += ref_v_sr[i];
+        sum_sr += v;
+        Codec8::decode_g1g2(packed_rtn.data(), i, bounds_rtn[0], bounds_rtn[1], bounds_rtn[2], bounds_rtn[3], m, v);
+        sum_rtn += v;
+    }
+    const double rel_err_sr = std::abs(sum_sr - sum_ref) / sum_ref;
+    const double rel_err_rtn = std::abs(sum_rtn - sum_ref) / sum_ref;
+    EXPECT_LT(rel_err_sr, 0.08) << "sum_sr=" << sum_sr << " sum_ref=" << sum_ref;
+    EXPECT_LT(rel_err_sr, rel_err_rtn) << "sr_err=" << rel_err_sr << " rtn_err=" << rel_err_rtn;
+
+    // Exact endpoint clamping: lo and hi map to 0 and kQMax regardless of seed.
+    std::vector<uint8_t> endpoint_packed(2 * Codec8::kBytesPerCell, 0);
+    Codec8::encode_us_sr(endpoint_packed.data(), 0, -2.0f, 1.0f, -2.0f, 3.0f, 1.0f, 5.0f, 12345u);
+    Codec8::encode_us_sr(endpoint_packed.data(), 1, 3.0f, 5.0f, -2.0f, 3.0f, 1.0f, 5.0f, 12345u);
+    EXPECT_EQ(endpoint_packed[0], 0u);
+    EXPECT_EQ(endpoint_packed[1], 0u);
+    EXPECT_EQ(endpoint_packed[2], 255u);
+    EXPECT_EQ(endpoint_packed[3], 255u);
+}
+
+TEST(JointAdamCodecTest, PerBlockLazyStepAndFlushMatchDenseJointAdam) {
+    using lfs::core::DataType;
+    using lfs::core::Device;
+    using lfs::core::Tensor;
+
+    constexpr int kN = 512; // Two 256-splat blocks: block 0 active, block 1 intermittently inactive.
+    constexpr int kAttr = 3;
+    constexpr int kBlocks = 2;
+    constexpr int kTotalSteps = 12;
+    constexpr float kLr = 1e-3f;
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+    constexpr float kEps = 1e-15f;
+
+    std::vector<float> init_param(kN * kAttr);
+    for (int i = 0; i < kN * kAttr; ++i) {
+        init_param[i] = 0.1f * std::sin(0.07f * static_cast<float>(i + 1));
+    }
+
+    auto make_buf = [&](const std::vector<float>& vals) {
+        return Tensor::from_vector(vals, {static_cast<size_t>(kN), static_cast<size_t>(kAttr)}, Device::CUDA);
+    };
+
+    Tensor p_dense = make_buf(init_param);
+    Tensor m_dense = Tensor::zeros({static_cast<size_t>(kN), static_cast<size_t>(kAttr * 4)}, Device::CUDA, DataType::UInt8);
+    Tensor b_dense = Tensor::zeros({static_cast<size_t>(kBlocks), size_t{4}}, Device::CUDA);
+
+    Tensor p_lazy = make_buf(init_param);
+    Tensor m_lazy = Tensor::zeros({static_cast<size_t>(kN), static_cast<size_t>(kAttr * 4)}, Device::CUDA, DataType::UInt8);
+    Tensor b_lazy = Tensor::zeros({static_cast<size_t>(kBlocks), size_t{4}}, Device::CUDA);
+    Tensor lazy_step = Tensor::zeros({static_cast<size_t>(kBlocks)}, Device::CUDA, DataType::Int32);
+
+    std::vector<float> host_grad(kN * kAttr);
+    std::vector<float> host_bp(kN);
+
+    for (int step = 1; step <= kTotalSteps; ++step) {
+        const bool block1_active = (step <= 5) || (step == 11);
+        for (int prim = 0; prim < kN; ++prim) {
+            const bool active = (prim < 256) || block1_active;
+            host_bp[prim] = active ? 0.25f : 0.0f;
+            for (int a = 0; a < kAttr; ++a) {
+                host_grad[prim * kAttr + a] =
+                    active ? (0.01f * std::cos(0.11f * static_cast<float>(prim + step * 7 + a))) : 0.0f;
+            }
+        }
+        Tensor g_dense = make_buf(host_grad);
+        Tensor g_lazy = make_buf(host_grad);
+        Tensor bp = Tensor::from_vector(host_bp, {static_cast<size_t>(kN)}, Device::CUDA);
+
+        const float bc1_rcp = 1.0f / (1.0f - std::pow(kBeta1, step));
+        const float bc2_sqrt_rcp = 1.0f / std::sqrt(1.0f - std::pow(kBeta2, step));
+
+        fast_lfs::optimizer::JointContiguousBatchEntry e_dense{};
+        e_dense.param = p_dense.ptr<float>();
+        e_dense.packed = m_dense.ptr<uint8_t>();
+        e_dense.bounds = b_dense.ptr<float>();
+        e_dense.grad = g_dense.ptr<float>();
+        e_dense.n_prims = kN;
+        e_dense.n_attr = kAttr;
+        e_dense.lr = kLr;
+        e_dense.bias_correction1_rcp = bc1_rcp;
+        e_dense.bias_correction2_sqrt_rcp = bc2_sqrt_rcp;
+        e_dense.zero_grad = 1;
+        e_dense.step_count = step;
+
+        fast_lfs::optimizer::JointContiguousBatchEntry e_lazy = e_dense;
+        e_lazy.param = p_lazy.ptr<float>();
+        e_lazy.packed = m_lazy.ptr<uint8_t>();
+        e_lazy.bounds = b_lazy.ptr<float>();
+        e_lazy.grad = g_lazy.ptr<float>();
+        e_lazy.lazy_step = lazy_step.ptr<int32_t>();
+        e_lazy.allow_lazy = 1;
+
+        fast_lfs::optimizer::GutRegularizationArgs gut_reg{};
+        gut_reg.blend_peak = bp.ptr<float>();
+
+        fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+            &e_dense, 1, nullptr, 0, 0.0f, nullptr, 0, 1.0f, kBeta1, kBeta2, kEps, nullptr,
+            nullptr, 0, 0.0f, nullptr, 0, nullptr, 0, 0.0f, 0.0f, gut_reg, false);
+        fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+            &e_lazy, 1, nullptr, 0, 0.0f, nullptr, 0, 1.0f, kBeta1, kBeta2, kEps, nullptr,
+            nullptr, 0, 0.0f, nullptr, 0, nullptr, 0, 0.0f, 0.0f, gut_reg, false);
+    }
+
+    fast_lfs::optimizer::JointContiguousBatchEntry e_flush{};
+    e_flush.param = p_lazy.ptr<float>();
+    e_flush.packed = m_lazy.ptr<uint8_t>();
+    e_flush.bounds = b_lazy.ptr<float>();
+    e_flush.n_prims = kN;
+    e_flush.n_attr = kAttr;
+    e_flush.lr = kLr;
+    e_flush.bias_correction1_rcp = 1.0f / (1.0f - std::pow(kBeta1, kTotalSteps));
+    e_flush.bias_correction2_sqrt_rcp = 1.0f / std::sqrt(1.0f - std::pow(kBeta2, kTotalSteps));
+    e_flush.lazy_step = lazy_step.ptr<int32_t>();
+    e_flush.step_count = kTotalSteps;
+    fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+        &e_flush, 1, nullptr, 0, 0.0f, nullptr, 0, 1.0f, kBeta1, kBeta2, kEps, nullptr,
+        nullptr, 0, 0.0f, nullptr, 0, nullptr, 0, 0.0f, 0.0f, {}, /*flush_only=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto out_dense = p_dense.cpu().to_vector();
+    const auto out_lazy = p_lazy.cpu().to_vector();
+    const auto steps_cpu = lazy_step.cpu().to_vector_int();
+    ASSERT_EQ(steps_cpu.size(), 2u);
+    EXPECT_EQ(steps_cpu[0], kTotalSteps);
+    EXPECT_EQ(steps_cpu[1], kTotalSteps);
+
+    float max_abs_diff = 0.0f;
+    for (size_t i = 0; i < out_dense.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(out_lazy[i])) << "i=" << i;
+        max_abs_diff = std::max(max_abs_diff, std::abs(out_dense[i] - out_lazy[i]));
+    }
+    EXPECT_LT(max_abs_diff, 5e-4f) << "max_abs_diff=" << max_abs_diff;
 }
