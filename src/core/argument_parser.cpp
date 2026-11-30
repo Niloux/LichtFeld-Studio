@@ -830,7 +830,6 @@ namespace {
             ::args::ValueFlag<float> cropbox_lr_scale(training_group, "scale", lfs::core::args::optimization_cli_help("--cropbox-lr-scale"), {"cropbox-lr-scale"});
             ::args::ValueFlag<float> cropbox_loss_weight(training_group, "weight", lfs::core::args::optimization_cli_help("--cropbox-loss-weight"), {"cropbox-loss-weight"});
             ::args::ValueFlag<float> cropbox_growth_inside(training_group, "share", lfs::core::args::optimization_cli_help("--cropbox-growth-inside"), {"cropbox-growth-inside"});
-            ::args::Flag no_roi(training_group, "no-roi", "Ignore dataset roi.json sidecar when loading a dataset or evaluating with --eval-mask cropbox", {"no-roi"});
             ::args::ValueFlag<float> thin_structure_weight(training_group, "weight", lfs::core::args::optimization_cli_help("--thin-structure-weight"), {"thin-structure-weight"});
             ::args::ValueFlag<float> late_lr_anneal(training_group, "fraction", lfs::core::args::optimization_cli_help("--late-lr-anneal"), {"late-lr-anneal"});
             ::args::ValueFlag<float> gradient_loss_weight(training_group, "weight", lfs::core::args::optimization_cli_help("--gradient-loss-weight"), {"gradient-loss-weight"});
@@ -1359,14 +1358,10 @@ namespace {
                         "Invalid --cropbox '{}'. A box needs six numbers x0,y0,z0,x1,y1,z1 with each minimum below its maximum",
                         ::args::get(cropbox)));
                 params.cropbox = *box;
-            }
-            params.no_roi = static_cast<bool>(no_roi);
-            if (params.no_roi && params.cropbox) {
-                return std::unexpected("--no-roi cannot be combined with --cropbox");
+                if (!cropbox_rotation)
+                    params.cropbox_rotation = std::nullopt;
             }
             if (cropbox_rotation) {
-                if (!params.cropbox)
-                    return std::unexpected("--cropbox-rotation turns the --cropbox box about its centre: it needs --cropbox");
                 const auto rotation = lfs::core::param::parse_cropbox_rotation(::args::get(cropbox_rotation));
                 if (!rotation)
                     return std::unexpected(std::format(
@@ -1499,18 +1494,6 @@ namespace {
                                 lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
                         }
                     }
-                }
-            }
-
-            if (crop && !params.cropbox && !params.resume_checkpoint && !params.resume_project) {
-                std::error_code roi_ec;
-                const bool has_roi_sidecar =
-                    !params.no_roi && !params.dataset.data_path.empty() &&
-                    lfs::core::native_fs::exists(params.dataset.data_path / "roi.json", roi_ec);
-                if (!has_roi_sidecar) {
-                    return std::unexpected(
-                        "--crop removes the splats outside the training crop box when training completes and when exporting: "
-                        "it needs --cropbox, dataset roi.json, or a resumed project that has a crop box");
                 }
             }
 
@@ -2250,6 +2233,11 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
             return std::unexpected(std::format("Config load failed: {}", opt_result.error()));
         }
         params->optimization = *opt_result;
+        if (params->overrides.cropbox && !params->cropbox.has_value()) {
+            params->cropbox = params->overrides.cropbox;
+            if (!params->cropbox_rotation.has_value())
+                params->cropbox_rotation = params->overrides.cropbox_rotation;
+        }
 
         if (!strategy.empty() &&
             !lfs::core::param::strategy_names_match(strategy, params->optimization.strategy)) {
@@ -2305,6 +2293,15 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
 
     if (apply_overrides) {
         apply_overrides();
+    }
+    if (params->cropbox_rotation && !params->cropbox) {
+        return std::unexpected(
+            "--cropbox-rotation turns the --cropbox box about its centre: it needs --cropbox");
+    }
+    if (flag_given("--crop") && !params->cropbox && !params->resume_checkpoint && !params->resume_project) {
+        return std::unexpected(
+            "--crop removes the splats outside the training crop box when training completes and when exporting: "
+            "it needs --cropbox, or a resumed project that has a crop box");
     }
     // A resumed project may hold its own mesh; the trainer checks that one when it starts.
     if (params->optimization.eval_green_infill && !params->resume_project && !params->resume_checkpoint &&

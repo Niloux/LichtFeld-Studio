@@ -27,7 +27,6 @@
 #include "lfs/training/sh_value_storage.hpp"
 #include "noise_infill.hpp"
 #include "normal_auto_generate.hpp"
-#include "roi_sidecar.hpp"
 #ifndef LFS_TRAINER_ONLY
 #include "rendering/mesh2splat.hpp"
 #endif
@@ -467,36 +466,8 @@ namespace lfs::training {
                 }
             }
 
-            // Keep the COLMAP sparse cloud as the initial point cloud when an
-            // init_path replaces it, so mix mode can combine both at training start.
-            const std::shared_ptr<lfs::core::PointCloud> initial_cloud =
-                (!data.point_cloud_mixed && use_init_path && data.point_cloud && data.point_cloud->size() > 0)
-                    ? data.point_cloud
-                    : point_cloud;
-            scene.setInitialPointCloud(initial_cloud);
-            const lfs::core::NodeId pc_id = scene.addPointCloud("PointCloud", point_cloud, dataset_id);
-            if (pc_id != lfs::core::NULL_NODE && !params.no_roi && !params.cropbox &&
-                !params.resume_checkpoint && !params.resume_project && !params.dataset.data_path.empty()) {
-                auto roi = read_roi_sidecar(params.dataset.data_path);
-                if (!roi) {
-                    return lfs::Status::failure(roi.error());
-                }
-                if (*roi) {
-                    const auto placement = make_roi_crop_polygon(**roi, scene.getTrainingDataOrigin());
-                    const lfs::core::NodeId poly_id = scene.addCropPolygon(
-                        "Model_crop_polygon", pc_id, placement.data, placement.local_transform);
-                    if (poly_id == lfs::core::NULL_NODE) {
-                        return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                            .code = lfs::ErrorCode::Internal,
-                            .domain = lfs::ErrorDomain::Training,
-                            .user_message = "Failed to add dataset roi.json crop polygon to scene",
-                            .detection = LFS_SOURCE_SITE_CURRENT(),
-                        }));
-                    }
-                    LOG_INFO("Region of interest: loaded roi.json ({} vertices, z=[{:.2f}, {:.2f}], area={:.1f} m^2)",
-                             (*roi)->vertices_xy.size(), (*roi)->z_min, (*roi)->z_max, (*roi)->area_m2);
-                }
-            }
+            scene.setInitialPointCloud(point_cloud);
+            scene.addPointCloud("PointCloud", point_cloud, dataset_id);
             return {};
         }
 
@@ -512,6 +483,7 @@ namespace lfs::training {
             install.parent_id = context.parent_id;
             install.point_cloud_node_id = context.point_cloud_node_id;
             install.node_transform = context.node_transform;
+            install.roi_identity = context.roi_identity;
             install.has_preserved_cropbox = context.has_preserved_cropbox;
             install.preserved_cropbox_data = context.preserved_cropbox_data;
             install.preserved_cropbox_transform = context.preserved_cropbox_transform;
@@ -1237,13 +1209,14 @@ namespace lfs::training {
                        : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
                              scene.getWorldTransform(volume.id);
         };
-        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(context.point_cloud_node_id));
+        if (const auto* polygon_node = scene.getNodeById(scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON));
             polygon_node && polygon_node->crop_polygon) {
+            context.roi_identity = PreservedRoiIdentity{polygon_node->uuid, polygon_node->name, polygon_node->visible, polygon_node->locked};
             context.preserved_crop_polygon = *polygon_node->crop_polygon;
             context.preserved_crop_polygon_transform = local_to_point_cloud(*polygon_node);
         }
 
-        const lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(context.point_cloud_node_id);
+        const lfs::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return context;
         }
@@ -1251,6 +1224,7 @@ namespace lfs::training {
         if (!cropbox_node || !cropbox_node->cropbox) {
             return context;
         }
+        context.roi_identity = PreservedRoiIdentity{cropbox_node->uuid, cropbox_node->name, cropbox_node->visible, cropbox_node->locked};
         context.preserved_cropbox_data = *cropbox_node->cropbox;
         context.preserved_cropbox_transform = local_to_point_cloud(*cropbox_node);
         context.has_preserved_cropbox = true;
@@ -1446,6 +1420,26 @@ namespace lfs::training {
             scene.setNodeTransform(model_id, install.node_transform);
         }
         scene.setTrainingModelNode(model_id);
+        if (install.roi_identity && (install.has_preserved_cropbox || install.preserved_crop_polygon)) {
+            lfs::core::Scene::RestoreNodeDesc desc;
+            desc.uuid = install.roi_identity->uuid;
+            desc.name = install.roi_identity->name;
+            desc.parent = model_id;
+            desc.visible = install.roi_identity->visible;
+            desc.locked = install.roi_identity->locked;
+            if (install.has_preserved_cropbox) {
+                desc.type = lfs::core::NodeType::CROPBOX;
+                desc.local_transform = install.preserved_cropbox_transform;
+                desc.cropbox = std::make_unique<lfs::core::CropBoxData>(install.preserved_cropbox_data);
+            } else {
+                desc.type = lfs::core::NodeType::CROP_POLYGON;
+                desc.local_transform = install.preserved_crop_polygon_transform;
+                desc.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*install.preserved_crop_polygon);
+            }
+            if (scene.restoreNodeWithUuid(std::move(desc)) == lfs::core::NULL_NODE)
+                return std::unexpected("Failed to preserve the training ROI in the scene");
+            return {};
+        }
         if (install.has_preserved_cropbox) {
             const lfs::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
             if (model_cropbox_id != lfs::core::NULL_NODE) {
@@ -1475,10 +1469,14 @@ namespace lfs::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(model->id);
-        if (cropbox_id == lfs::core::NULL_NODE) {
-            cropbox_id = scene.addCropBox("Model_cropbox", model->id);
+        lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
+        const lfs::core::NodeId polygon_id =
+            scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON);
+        if (cropbox_id != lfs::core::NULL_NODE || polygon_id != lfs::core::NULL_NODE) {
+            LOG_INFO("Region of interest: keeping existing crop region on training model");
+            return {};
         }
+        cropbox_id = scene.addCropBox("Model_cropbox", model->id);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::Internal,

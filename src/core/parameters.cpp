@@ -1451,6 +1451,64 @@ namespace lfs::core {
                     params.image_count_scaler = params.steps_scaler > 0.f ? params.steps_scaler : 1.f;
                 return params;
             }
+
+            [[nodiscard]] std::optional<std::string> parse_cropbox_fields_from_json(
+                const nlohmann::json& json,
+                std::optional<std::array<float, 6>>& cropbox,
+                std::optional<std::array<float, 3>>& cropbox_rotation) {
+                std::optional<std::array<float, 6>> parsed_box;
+                if (json.contains("cropbox")) {
+                    const auto& jbox = json["cropbox"];
+                    if (!jbox.is_array() || jbox.size() != 6) {
+                        return std::string(
+                            "Invalid cropbox field: expected array of 6 numbers [x0, y0, z0, x1, y1, z1]");
+                    }
+                    std::array<float, 6> box{};
+                    for (size_t i = 0; i < 6; ++i) {
+                        if (!jbox[i].is_number())
+                            return std::string("Invalid cropbox field: expected finite numbers");
+                        const double v = jbox[i].get<double>();
+                        if (!std::isfinite(v))
+                            return std::string("Invalid cropbox field: expected finite numbers");
+                        box[i] = static_cast<float>(v);
+                    }
+                    if (!(box[0] < box[3] && box[1] < box[4] && box[2] < box[5])) {
+                        return std::string("Invalid cropbox field: each minimum must be below its maximum");
+                    }
+                    parsed_box = box;
+                }
+
+                std::optional<std::array<float, 3>> parsed_rot;
+                if (json.contains("cropbox_rotation")) {
+                    if (!parsed_box && !cropbox) {
+                        return std::string("cropbox_rotation in config requires cropbox");
+                    }
+                    const auto& jrot = json["cropbox_rotation"];
+                    if (!jrot.is_array() || jrot.size() != 3) {
+                        return std::string(
+                            "Invalid cropbox_rotation field: expected array of 3 numbers [rx, ry, rz]");
+                    }
+                    std::array<float, 3> rot{};
+                    for (size_t i = 0; i < 3; ++i) {
+                        if (!jrot[i].is_number())
+                            return std::string("Invalid cropbox_rotation field: expected finite numbers");
+                        const double v = jrot[i].get<double>();
+                        if (!std::isfinite(v))
+                            return std::string("Invalid cropbox_rotation field: expected finite numbers");
+                        rot[i] = static_cast<float>(v);
+                    }
+                    parsed_rot = rot;
+                }
+
+                if (parsed_box) {
+                    cropbox = parsed_box;
+                    if (!parsed_rot)
+                        cropbox_rotation = std::nullopt;
+                }
+                if (parsed_rot)
+                    cropbox_rotation = parsed_rot;
+                return std::nullopt;
+            }
         } // namespace
 
         OptimizationParameters OptimizationParameters::from_json(const nlohmann::json& json) {
@@ -1493,6 +1551,10 @@ namespace lfs::core {
             if (!overrides.dataset_json.empty())
                 apply_dataset_json_overlay(
                     target.dataset, parse_overlay_object(overrides.dataset_json));
+            if (overrides.cropbox) {
+                target.cropbox = overrides.cropbox;
+                target.cropbox_rotation = overrides.cropbox_rotation;
+            }
         }
 
         std::expected<OptimizationParameters, std::string> read_optim_params_from_json(
@@ -1535,6 +1597,10 @@ namespace lfs::core {
                 if (json.contains("dataset") && json["dataset"].is_object() &&
                     !json["dataset"].empty()) {
                     captured_overrides.dataset_json = json["dataset"].dump();
+                }
+                if (const auto error = parse_cropbox_fields_from_json(
+                        json, captured_overrides.cropbox, captured_overrides.cropbox_rotation)) {
+                    return std::unexpected(*error);
                 }
                 return params;
             } catch (const std::exception& e) {
@@ -1621,6 +1687,11 @@ namespace lfs::core {
                         }
                         params.server.tcp_connection = server_json["tcp_connection"].get<bool>();
                     }
+                }
+
+                if (const auto error = parse_cropbox_fields_from_json(
+                        json, params.cropbox, params.cropbox_rotation)) {
+                    return std::unexpected(config_import_error(*error, path));
                 }
 
                 if (const auto error = params.optimization.validate(); !error.empty()) {

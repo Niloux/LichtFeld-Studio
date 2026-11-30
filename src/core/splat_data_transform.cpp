@@ -32,12 +32,13 @@ namespace lfs::core {
 
     namespace {
 
-        // Bounds between the 1st and 99th percentile of every axis of [N, 3] positions. Host positions use selection
-        // instead of a full sort: the same order statistics without the seconds a sort of millions of points takes.
+        // Bounds between the 0.1st and 99.9th percentile (1st..99th for small clouds < 1000 points) of
+        // every axis of [N, 3] positions so sparse outliers drop out without clipping tall towers or wires.
         void percentile_bounds(const Tensor& means, glm::vec3& min_bounds, glm::vec3& max_bounds, const float padding) {
             LFS_ASSERT(means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32);
             const int64_t n = means.size(0);
-            const int64_t lo = n / 100;
+            const int64_t divisor = n >= 1000 ? 1000 : 100;
+            const int64_t lo = n / divisor;
             const int64_t hi = n - 1 - lo;
             if (means.device() == Device::CUDA) {
                 for (int i = 0; i < 3; ++i) {

@@ -46,6 +46,7 @@ namespace fast_lfs::optimizer {
         float* scale_loss_out = nullptr;
         float* erank_loss_out = nullptr;
         float* dc_loss_out = nullptr;
+        float dc_max_rgb = 1.0f;
     };
 
     // Ray-depth coordinate around the unfused Adam step (lfs/training/ray_depth_step.cuh).
@@ -225,6 +226,21 @@ namespace fast_lfs::optimizer {
         const int slots_per_primitive,
         const int bits,
         const int n_prims,
+        cudaStream_t stream = nullptr);
+
+    void fill_u16_at_indices(
+        std::uint16_t* data,
+        const int64_t* indices_device,
+        int n_indices,
+        int n_prims,
+        std::uint16_t value,
+        cudaStream_t stream = nullptr);
+
+    void fill_u16_range(
+        std::uint16_t* data,
+        int start,
+        int count,
+        std::uint16_t value,
         cudaStream_t stream = nullptr);
 
     // re-encode gathered joint rows under destination block bounds.

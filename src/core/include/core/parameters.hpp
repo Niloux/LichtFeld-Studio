@@ -599,9 +599,12 @@ namespace lfs::core {
         struct LFS_CORE_API ExplicitTrainingOverrides {
             std::string optimization_json;
             std::string dataset_json;
+            std::optional<std::array<float, 6>> cropbox;
+            std::optional<std::array<float, 3>> cropbox_rotation;
 
             [[nodiscard]] bool empty() const noexcept {
-                return optimization_json.empty() && dataset_json.empty();
+                return optimization_json.empty() && dataset_json.empty() && !cropbox.has_value() &&
+                       !cropbox_rotation.has_value();
             }
             [[nodiscard]] bool has_optimization_key(std::string_view key) const;
             [[nodiscard]] bool has_dataset_key(std::string_view key) const;
@@ -642,8 +645,6 @@ namespace lfs::core {
             // Turns the --cropbox box about its centre by X, Y, Z degrees about the dataset's axes, as Rx * Ry * Rz.
             // Unset keeps the box axis-aligned with its corners stored as given.
             std::optional<std::array<float, 3>> cropbox_rotation = std::nullopt;
-            // Ignore dataset roi.json sidecar when loading a dataset or evaluating with --eval-mask cropbox.
-            bool no_roi = false;
 
             // Optional trained splats to append to the training model before optimizer initialization
             std::vector<std::filesystem::path> add_splat_paths;
@@ -652,6 +653,9 @@ namespace lfs::core {
             float freeze_lr_scale = 0.0f;
             bool exclude_frozen_add_splats_from_export = false;
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
+
+            // Internal checkpoint metadata. Hash of the original depth-anchor geometry.
+            std::optional<std::uint64_t> depth_anchor_seed_v1;
 
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;

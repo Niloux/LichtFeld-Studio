@@ -24,6 +24,9 @@ def _install_stub_modules(monkeypatch):
     lf_stub.get_render_mode_controls_open = lambda: False
     lf_stub.set_render_mode_controls_open = lambda _open: None
     lf_stub.ui = SimpleNamespace(
+        get_model_alignment_state=lambda: SimpleNamespace(active=False),
+        ModelAlignmentDisplayMode=SimpleNamespace(SEPARATE="separate", OVERLAY_LEFT="overlay_left",
+                                                  OVERLAY_RIGHT="overlay_right", WIPE="wipe"),
         PanelSpace=SimpleNamespace(FLOATING="FLOATING", BOTTOM_DOCK="BOTTOM_DOCK"),
         add_hook=lambda panel, section, callback, position="append": hook_calls.append(
             (panel, section, callback, position)
@@ -336,7 +339,8 @@ def test_toolbar_binds_overlay_model_fields(toolbar_module):
     assert "viewport_export_action" in model.bound_events
 
 
-def test_bottom_dock_toolbar_selection_and_dispatch_rules(toolbar_module, monkeypatch):
+@pytest.mark.parametrize("explicit_activation", [False, True])
+def test_bottom_dock_toolbar_selection_and_dispatch_rules(toolbar_module, monkeypatch, explicit_activation):
     module, _hook_calls, _remove_calls = toolbar_module
     lf_stub = sys.modules["lichtfeld"]
     spaces = {
@@ -362,7 +366,15 @@ def test_bottom_dock_toolbar_selection_and_dispatch_rules(toolbar_module, monkey
     calls = []
     set_visible = lambda value: calls.append(("visible", value))
     set_active = lambda panel_id: (calls.append(("active", panel_id)), active.__setitem__(0, panel_id))
-    monkeypatch.setattr(lf_stub.ui, "set_bottom_dock_active_tab", set_active, raising=False)
+    collapsed = [False]
+    if explicit_activation:
+        monkeypatch.setattr(lf_stub.ui, "activate_bottom_dock_tab", set_active, raising=False)
+        monkeypatch.setattr(lf_stub.ui, "is_bottom_dock_collapsed", lambda: collapsed[0], raising=False)
+        monkeypatch.setattr(
+            lf_stub.ui, "set_bottom_dock_active_tab", lambda _: pytest.fail("passive setter called")
+        )
+    else:
+        monkeypatch.setattr(lf_stub.ui, "set_bottom_dock_active_tab", set_active, raising=False)
 
     active[0] = ""
     module._toggle_bottom_dock_panel(module._HISTOGRAM_PANEL_ID, False, set_visible)
@@ -378,10 +390,21 @@ def test_bottom_dock_toolbar_selection_and_dispatch_rules(toolbar_module, monkey
     module._toggle_bottom_dock_panel(module._HISTOGRAM_PANEL_ID, True, set_visible)
     assert calls == [("visible", False)]
 
+    if explicit_activation:
+        collapsed[0] = True
+        calls.clear()
+        assert not module._bottom_dock_panel_selected(module._HISTOGRAM_PANEL_ID, True)
+        module._toggle_bottom_dock_panel(module._HISTOGRAM_PANEL_ID, True, set_visible)
+        assert calls == [("active", module._HISTOGRAM_PANEL_ID)]
+
     spaces[module._HISTOGRAM_PANEL_ID] = lf_stub.ui.PanelSpace.FLOATING
     calls.clear()
     module._toggle_bottom_dock_panel(module._HISTOGRAM_PANEL_ID, True, set_visible)
     assert calls == [("visible", False)]
+
+    calls.clear()
+    module._toggle_bottom_dock_panel(module._HISTOGRAM_PANEL_ID, False, set_visible)
+    assert calls == [("visible", True)]
 
 
 def test_toolbar_attach_handle_marks_model_dirty(toolbar_module):
@@ -1160,6 +1183,7 @@ def test_crop_enable_toggle_tracks_dataset_stages_and_uses_cropbox_operator(
             "selected": True,
             "enabled": True,
             "opacity": "1",
+            "separator_before": False,
         }
     ]
     assert snapshot["crop_settings_buttons"] == [
@@ -1175,6 +1199,7 @@ def test_crop_enable_toggle_tracks_dataset_stages_and_uses_cropbox_operator(
             "selected": False,
             "enabled": True,
             "opacity": "1",
+            "separator_before": False,
         }
     ]
 
@@ -1403,7 +1428,7 @@ def test_crop_roi_stale_slider_events_do_not_write_live_params(
     controller = module._ViewportToolbarController()
     # Selection can disappear before the next toolbar poll updates its cached flag.
     controller._crop_roi_params_available = True
-    monkeypatch.setattr(controller._gizmo, "cropbox_toolbar_signature", lambda: signature)
+    monkeypatch.setattr(controller._gizmo, "cropbox_toolbar_signature", lambda roi_only=False: signature)
 
     controller._set_crop_roi_param("cropbox_lr_scale", "0.1")
     controller._set_crop_roi_param("cropbox_loss_weight", "0.1")
@@ -1758,7 +1783,7 @@ def test_viewport_overlay_template_moves_tools_left_and_transform_numbers_center
     assert 'class="toolbar-flyout-divider hidden"' not in rml
     assert "toolbar-flyout" not in rml
     assert rml.count('data-for="button : selection_group_buttons"') == 2
-    assert rml.count('class="toolbar-separator"') == 10
+    assert rml.count('data-class-hidden="!button.separator_before"') == 2
     assert 'class="toolbar-separator hidden"' in rml
     assert rml.count('class="viewport-gizmo-controls"') == 2
     assert rml.count('class="viewport-gizmo-control-row"') == 2
@@ -2170,14 +2195,10 @@ def test_empty_viewport_rejects_independent_split_activation_and_hides_orphan_ui
         divider_start,
     )
     divider_block = gui_manager[divider_start:divider_end]
-
-    assert (
-        "rendering && rendering->isSplitViewActive() && "
-        "!rendering->isIndependentSplitViewActive())"
-        in divider_block
-    )
+    assert "rendering && rendering->isSplitViewActive()" in divider_block
     assert "rendering->getSplitDividerScreenX" in divider_block
     assert "rendering->getContentBounds" in divider_block
+
 
 
 def test_right_panel_tabs_keep_stable_boundaries_without_transparent_shell():
@@ -2221,12 +2242,15 @@ def test_right_panel_tabs_keep_stable_boundaries_without_transparent_shell():
     assert "border-color: @{border};" in rule_body(right_panel_theme, ".tab")
     assert "border-color: @{primary};" in rule_body(right_panel_theme, ".tab:focus-visible")
 
-    for shared_token in (
-        "right_panel.tab_active_bg",
-        "right_panel.separator",
-    ):
-        assert f"@{{{shared_token}}}" in panel_tabs_theme
-        assert f'{{"{shared_token}"' in resolver
+    bottom_tabs_rcss = (resources / "panel_tabs.rcss").read_text(encoding="utf-8")
+    assert "flex-direction: row;" in rule_body(bottom_tabs_rcss, "#tab-strip-viewport")
+    assert "border-bottom-width: 0;" in rule_body(bottom_tabs_rcss, ".tab.active")
+    assert "border-color: @{border};" in rule_body(panel_tabs_theme, ".tab")
+    assert "@{dock.tab_hover_decor};" in rule_body(panel_tabs_theme, ".tab:hover")
+    assert "border-color: @{primary};" in rule_body(panel_tabs_theme, ".tab:focus-visible")
+    assert "background-color: transparent;" in rule_body(panel_tabs_theme, ".tab.active")
+    assert "border-color: @{primary};" in rule_body(panel_tabs_theme, ".tab.active")
+    assert "@{dock.tab_separator}" in panel_tabs_theme
 
     hover_rule = rule_body(right_panel_theme, ".tab:hover")
     assert "border-color:" not in hover_rule
@@ -2723,6 +2747,8 @@ def test_align_toolbar_signature_tracks_can_apply(toolbar_module):
     controller = module._ViewportToolbarController()
 
     lf_stub.ui.get_active_tool = lambda: "builtin.align"
+    split_mode = {"value": "none"}
+    lf_stub.ui.get_split_view_mode = lambda: split_mode["value"]
     can_apply = {"value": False}
     lf_stub.ui.can_apply_align = lambda: can_apply["value"]
     lf_stub.ui.get_align_axis_snap = lambda: True
@@ -2736,6 +2762,10 @@ def test_align_toolbar_signature_tracks_can_apply(toolbar_module):
     assert signature_disabled != signature_enabled
     assert signature_disabled[-4:-1] == (False, True, False)
     assert signature_enabled[-4:-1] == (True, True, False)
+
+    split_mode["value"] = "ply_comparison"
+    assert controller._toolbar_signature(None) != signature_enabled
+    split_mode["value"] = "none"
 
     preview["value"] = True
     assert controller._toolbar_signature(None) != signature_enabled
@@ -2767,10 +2797,95 @@ def test_align_toolbar_actions_route_to_gizmo_dispatch(toolbar_module):
     assert calls == [("preview", None), ("snap", False), ("edge", True), ("apply", None), ("clear", None)]
 
 
+def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(toolbar_module):
+    module, *_ = toolbar_module
+    lf = sys.modules["lichtfeld"]
+    lf.ui.get_active_tool = lambda: "builtin.scale_distance"
+    lf.ui.get_split_view_mode = lambda: "independent_dual"
+    lf.ui.can_apply_align = lambda: False
+    lf.ui.get_align_preview = lambda: False
+    lf.ui.get_align_edge_to_axis = lambda: False
+    calls = []
+    lf.ui.toggle_model_alignment_preview = lambda: calls.append("preview")
+    lf.ui.apply_model_alignment = lambda: calls.append("apply")
+    lf.ui.clear_model_alignment_points = lambda: calls.append("clear")
+
+    def state(linked=False, mode="separate", swap=True, delete=False, undo=False):
+        return SimpleNamespace(active=True, preview=lf.ui.get_align_preview(), can_apply=lf.ui.can_apply_align(),
+                               linked=linked, display_mode=mode, can_swap_roles=swap,
+                               can_delete_pair=delete, can_undo=undo)
+
+    lf.ui.get_model_alignment_state = lambda: state()
+    lf.ui.set_model_alignment_display = lambda mode: calls.append(mode)
+    lf.ui.cancel_model_alignment = lambda: calls.append("cancel")
+    controller = module._ViewportToolbarController()
+    snapshot = controller._gizmo.snapshot()
+    assert snapshot["show_model_alignment_toolbar"]
+    assert not snapshot["show_scale_distance_toolbar"]
+    assert not snapshot["show_crop_toolbar"]
+    assert not snapshot["selection_group_buttons"]
+    assert not snapshot["transform_group_buttons"]
+    assert not snapshot["gizmo_buttons"]
+    picking = {record["button_id"]: record for record in snapshot["align_action_buttons"]}
+    assert picking["model-alignment-swap"]["enabled"]
+    assert not picking["model-alignment-swap"]["selected"]
+    assert "model-alignment-link" not in picking
+    assert "model-alignment-separate" not in picking
+    assert "model-alignment-wipe" not in picking
+    assert "align-apply" not in picking
+    assert not picking["model-alignment-delete"]["enabled"]
+    assert [record["button_id"] for record in snapshot["align_action_buttons"]
+            if record["separator_before"]] == ["align-clear", "model-alignment-cancel"]
+    selection_signature = controller._toolbar_signature(None)
+    lf.ui.get_model_alignment_state = lambda: state(delete=True, undo=True)
+    assert controller._toolbar_signature(None) != selection_signature
+    selected = {record["button_id"]: record for record in controller._gizmo.snapshot()["align_action_buttons"]}
+    assert selected["model-alignment-delete"]["enabled"]
+    lf.ui.get_model_alignment_state = lambda: state()
+    signature = controller._toolbar_signature(None)
+
+    lf.ui.can_apply_align = lambda: True
+    lf.ui.get_align_preview = lambda: True
+    lf.ui.get_model_alignment_state = lambda: state(True, "overlay_left", False, False, True)
+    assert controller._toolbar_signature(None) != signature
+    records = controller._gizmo.snapshot()["align_action_buttons"]
+    by_value = {record["value"]: record for record in records if record["action"] == "model_alignment_control"}
+    assert by_value["left"]["selected"]
+    assert by_value["link"]["selected"]
+    assert "swap" not in by_value
+    assert not by_value["separate"]["selected"]
+    preview = {record["button_id"]: record for record in records}
+    assert preview["align-preview"]["tooltip_key"] == "align.edit_points"
+    assert preview["align-apply"]["enabled"]
+    assert preview["align-apply"]["tooltip_key"] == "align.apply_preview"
+    assert "align-clear" not in preview
+    assert all(not record["label"] and record["icon_src"] for record in records)
+    assert by_value["left"]["icon_src"] != by_value["right"]["icon_src"]
+    assert by_value["link"]["tooltip_key"] == "align.unlink_cameras"
+    assert [record["value"] for record in records if record["separator_before"]] == ["separate", "link", "cancel"]
+    lf.ui.get_model_alignment_state = lambda: state(swap=False)
+    separate = controller._gizmo.snapshot()["align_action_buttons"]
+    assert [record["value"] for record in separate
+            if record["action"] == "model_alignment_control" and record["selected"]] == ["separate"]
+    lf.ui.get_model_alignment_state = lambda: state(mode="wipe", swap=False)
+    wipe = {record["value"]: record for record in controller._gizmo.snapshot()["align_action_buttons"]}
+    assert wipe["wipe"]["selected"] and wipe["wipe"]["icon_src"]
+    assert not wipe["separate"]["selected"]
+    assert not wipe["link"]["enabled"]
+    assert wipe["link"]["tooltip_key"] == "align.wipe_camera"
+    for action in ("right", "wipe", "separate", "cancel"):
+        controller._on_toolbar_action(None, None, ["model_alignment_control", action])
+    assert calls == ["overlay_right", "wipe", "separate", "cancel"]
+    for action in ("model_alignment_preview", "model_alignment_apply", "model_alignment_clear"):
+        controller._on_toolbar_action(None, None, [action, ""])
+    assert calls[-3:] == ["preview", "apply", "clear"]
+
+
 def test_align_toolbar_buttons_follow_native_state(toolbar_module):
     module, _hook_calls, _remove_calls = toolbar_module
     lf_stub = sys.modules["lichtfeld"]
     ready = {"value": False}
+    lf_stub.ui.get_split_view_mode = lambda: "none"
     lf_stub.ui.can_apply_align = lambda: ready["value"]
     lf_stub.ui.get_align_axis_snap = lambda: True
     lf_stub.ui.get_align_edge_to_axis = lambda: False
@@ -2798,6 +2913,9 @@ def test_align_toolbar_buttons_follow_native_state(toolbar_module):
     assert buttons[1]["enabled"] is True
     assert buttons[3]["selected"] is False
     assert buttons[4]["selected"] is True
+
+    lf_stub.ui.get_split_view_mode = lambda: "ply_comparison"
+    assert controller._build_align_action_records("builtin.align") == buttons
 
 
 @pytest.mark.parametrize("mode,error,handled", [("walk", "No Walk support below the camera", True),

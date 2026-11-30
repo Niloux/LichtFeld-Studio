@@ -19,12 +19,15 @@
 #include "io/project_recovery.hpp"
 #include "kernels/depth_loss.hpp"
 #include "kernels/gradient_residual.hpp"
+#include "kernels/photometric_robust_weight.hpp"
 #include "kernels/thin_structure.hpp"
+#include "las_prior_sidecar.hpp"
 #include "lfs/kernels/ssim.cuh"
 #include "losses/mask_loss.hpp"
 #include "losses/photometric_loss.hpp"
 #include "metrics/metrics.hpp"
 #include "optimizer/scheduler.hpp"
+#include "photometric_weights_sidecar.hpp"
 #include "progress.hpp"
 #include "project_snapshot_chapters.hpp"
 #include "strategies/istrategy.hpp"
@@ -671,6 +674,9 @@ namespace lfs::training {
             lfs::core::Tensor normal_pixel_weight;
             // Already included in loss; retain it when replacing only the image terms for ROI reporting.
             lfs::core::Tensor mask_regularization_loss;
+            // Offline static confidence weight (base * sidecar only, excluding online residual suppression)
+            // for densify error map.
+            lfs::core::Tensor diffuse_weight;
         };
 
         // Masked photometric loss with optional alpha gradient
@@ -683,7 +689,8 @@ namespace lfs::training {
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
             const lfs::core::Tensor& structure_map = {},
-            int iteration = 0, CalibrationCorrection* fit = nullptr);
+            int iteration = 0, CalibrationCorrection* fit = nullptr,
+            const lfs::core::Tensor& diffuse_weight_sidecar = {});
 
         // Validate masks exist for all cameras when mask mode is enabled
         std::expected<void, std::string> validate_masks();
@@ -717,7 +724,7 @@ namespace lfs::training {
             lfs::core::SplatData& model,
             AdamOptimizer& optimizer);
         // Removes the splats outside the training crop box (inside it when inverse).
-        void crop_to_training_cropbox();
+        [[nodiscard]] lfs::Status crop_to_training_cropbox();
         // Whether the camera stands inside the crop box (host pose, no device read).
         [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
         [[nodiscard]] bool morton_reorder_due(int iter) const;
@@ -763,6 +770,7 @@ namespace lfs::training {
                    !params.optimization.ppisp_sidecar_path.empty();
         }
         [[nodiscard]] PPISPControllerPool* controller_pool_for_save(int iteration) const;
+        void refresh_dc_max_rgb();
         lfs::core::Tensor applyPPISPForEval(const lfs::core::Tensor& rgb, const lfs::core::Camera& cam) const;
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
@@ -922,6 +930,9 @@ namespace lfs::training {
         // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
         // when the seed was skipped or disabled; eval then uses exposure 0.
         std::optional<float> ppisp_exif_exposure_mean_;
+        float cached_dc_max_rgb_ = 1.0f;
+        mutable std::unordered_map<int, float> train_exif_ev_by_uid_;
+        mutable bool train_exif_ev_populated_ = false;
         mutable std::atomic<int> eval_ppisp_applied_{0};
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};
@@ -1028,6 +1039,8 @@ namespace lfs::training {
 
         // Cached GPU scalar to avoid per-iteration allocation
         core::Tensor loss_accumulator_;
+        size_t last_morton_size_ = 0;
+        int last_morton_iter_ = 0;
         // persistent FastGS scale/opacity reg loss scalars (filled in fused bwd)
         core::Tensor fused_scale_reg_loss_;
         core::Tensor fused_opacity_reg_loss_;
@@ -1054,6 +1067,9 @@ namespace lfs::training {
         core::Tensor normal_loss_grad_;
         core::Tensor normal_loss_partials_;
         core::Tensor depth_distortion_grad_;
+        core::Tensor median_depth_grad_;
+        core::Tensor free_space_limit_;
+        core::Tensor free_space_weight_;
         core::Tensor normal_consistency_scalar_;
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;
@@ -1074,6 +1090,8 @@ namespace lfs::training {
         // for camera-space priors.
         std::array<float, 9> normal_prior_world_rotation_{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
         std::unordered_map<int, lfs::training::kernels::DepthAnchor> depth_anchors_;
+        std::optional<LasPriorSidecar> las_prior_sidecar_;
+        std::optional<std::uint64_t> depth_anchor_seed_;
         // View uid -> the uid earlier versions gave that view, for views whose uid changed.
         std::unordered_map<int, int> legacy_view_uids_;
         bool depth_anchor_fit_attempted_ = false;
@@ -1088,6 +1106,8 @@ namespace lfs::training {
         // Mask preprocess workspace: photometric weight / opacity penalty / alpha-consistent
         // (fused kernels; grow-only for allocation-free steady state when masks/ROI on).
         lfs::training::losses::MaskPreprocessWorkspace mask_preprocess_workspace_;
+        PhotometricWeightsSidecar photometric_weights_;
+        kernels::PhotometricRobustWorkspace photometric_robust_workspace_;
         bool empty_ignore_mask_warned_ = false;
         // The ignore-mask warning reads a view's loss normalization through this pinned slot
         // on a later step, so the loss never waits for it.
@@ -1189,7 +1209,6 @@ namespace lfs::training {
         // Monotonic, never rolls back. Incremented at the frozen persistent
         // commit boundaries and embedded in terminal MutationStamp context.
         std::uint64_t mutation_epoch_ = 0;
-        std::size_t last_morton_size_ = 0;
         // Where the last failed train_step stopped.
         MutationStamp failed_step_{};
 

@@ -1810,52 +1810,6 @@ TEST(ArgumentParserTest, TrainingRejectsCropWithoutCropBox) {
     EXPECT_NE(parsed.error().find("--cropbox"), std::string::npos);
 }
 
-TEST(ArgumentParserTest, TrainingHandlesNoRoiAndCropWithRoiSidecar) {
-    const auto data_dir = std::filesystem::path(make_test_path("lfs_arg_parser_roi_sidecar_data"));
-    const auto output_path = make_test_path("lfs_arg_parser_roi_sidecar_out");
-    std::filesystem::create_directories(data_dir);
-    {
-        std::ofstream f(data_dir / "roi.json", std::ios::binary);
-        f << R"({"version":1,"type":"polygon_prism","z_min":0,"z_max":5,"vertices_xy":[[0,0],[1,0],[0,1]]})";
-    }
-    const auto data_path = lfs::core::path_to_utf8(data_dir);
-
-    {
-        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
-                              "--output-path", output_path.c_str(), "--crop"};
-        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
-        ASSERT_TRUE(parsed.has_value()) << parsed.error();
-        EXPECT_TRUE((*parsed)->optimization.crop_to_cropbox);
-        EXPECT_FALSE((*parsed)->no_roi);
-    }
-
-    {
-        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
-                              "--output-path", output_path.c_str(), "--no-roi", "--crop"};
-        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
-        ASSERT_FALSE(parsed.has_value());
-    }
-
-    {
-        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
-                              "--output-path", output_path.c_str(), "--no-roi"};
-        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
-        ASSERT_TRUE(parsed.has_value()) << parsed.error();
-        EXPECT_TRUE((*parsed)->no_roi);
-    }
-
-    {
-        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
-                              "--output-path", output_path.c_str(), "--no-roi", "--cropbox", "0,0,0,1,1,1"};
-        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
-        ASSERT_FALSE(parsed.has_value());
-        EXPECT_NE(parsed.error().find("--no-roi"), std::string::npos);
-    }
-
-    std::error_code ec;
-    std::filesystem::remove_all(data_dir, ec);
-}
-
 TEST(ArgumentParserTest, TrainingRejectsCropBoxWithoutVolume) {
     const auto data_path = make_test_path("lfs_arg_parser_invalid_cropbox_data");
     const auto output_path = make_test_path("lfs_arg_parser_invalid_cropbox_output");
@@ -3593,4 +3547,84 @@ TEST(ArgumentParserTest, CalibrationCorrectionIsOnByDefaultAndTurnsOff) {
     ASSERT_NE(mode, nullptr);
     EXPECT_FALSE(mode->params->optimization.calibration_correction);
     EXPECT_TRUE(mode->params->overrides.has_optimization_key("calibration_correction"));
+}
+
+TEST(ArgumentParserTest, ConfigCropboxLoadsAndRoundTripsAndCliOverrides) {
+    const auto dir = std::filesystem::path(make_test_path("lfs_arg_parser_config_cropbox"));
+    std::filesystem::create_directories(dir);
+    const auto data_path = (dir / "data").string();
+    const auto output_path = (dir / "out").string();
+    const auto config_path = dir / "trainer.json";
+
+    auto config = nlohmann::json{
+        {"dataset", lfs::core::param::DatasetConfig{}.to_json()},
+        {"optimization", lfs::core::param::OptimizationParameters::mrnf_defaults().to_json()},
+        {"cropbox", {-10.0f, -20.0f, -2.0f, 30.0f, 40.0f, 18.0f}},
+        {"cropbox_rotation", {0.0f, 0.0f, 15.0f}}};
+    config["optimization"]["crop_to_cropbox"] = true;
+    config["optimization"]["cropbox_growth_inside"] = 0.95f;
+    config["optimization"]["cropbox_loss_weight"] = 0.05f;
+    std::ofstream(config_path) << config.dump(2);
+
+    const auto config_str = config_path.string();
+    const char* from_json_argv[] = {
+        "LichtFeld-Studio", "--headless",
+        "-d", data_path.c_str(), "-o", output_path.c_str(),
+        "--config", config_str.c_str()};
+    auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(from_json_argv)), from_json_argv);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    ASSERT_TRUE((*parsed)->cropbox.has_value());
+    ASSERT_TRUE((*parsed)->cropbox_rotation.has_value());
+    EXPECT_EQ((*parsed)->cropbox.value(), (std::array<float, 6>{-10.0f, -20.0f, -2.0f, 30.0f, 40.0f, 18.0f}));
+    EXPECT_EQ((*parsed)->cropbox_rotation.value(), (std::array<float, 3>{0.0f, 0.0f, 15.0f}));
+    EXPECT_TRUE((*parsed)->optimization.crop_to_cropbox);
+    EXPECT_FLOAT_EQ((*parsed)->optimization.cropbox_growth_inside, 0.95f);
+    EXPECT_FLOAT_EQ((*parsed)->optimization.cropbox_loss_weight, 0.05f);
+
+    // --crop CLI flag accepts cropbox sourced from --config JSON.
+    const char* crop_cli_argv[] = {
+        "LichtFeld-Studio", "--headless",
+        "-d", data_path.c_str(), "-o", output_path.c_str(),
+        "--config", config_str.c_str(), "--crop"};
+    auto parsed_crop = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(crop_cli_argv)), crop_cli_argv);
+    ASSERT_TRUE(parsed_crop.has_value()) << parsed_crop.error();
+    EXPECT_TRUE((*parsed_crop)->optimization.crop_to_cropbox);
+
+    // CLI --cropbox overrides JSON cropbox and clears stale JSON cropbox_rotation unless specified on CLI.
+    const char* override_argv[] = {
+        "LichtFeld-Studio", "--headless",
+        "-d", data_path.c_str(), "-o", output_path.c_str(),
+        "--config", config_str.c_str(),
+        "--cropbox", "-5,-5,-1,5,5,9"};
+    auto parsed_override = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(override_argv)), override_argv);
+    ASSERT_TRUE(parsed_override.has_value()) << parsed_override.error();
+    ASSERT_TRUE((*parsed_override)->cropbox.has_value());
+    EXPECT_EQ((*parsed_override)->cropbox.value(), (std::array<float, 6>{-5.0f, -5.0f, -1.0f, 5.0f, 5.0f, 9.0f}));
+    EXPECT_FALSE((*parsed_override)->cropbox_rotation.has_value());
+
+    // save_training_parameters_to_json -> read_training_parameters_from_json round-trip.
+    const auto saved_path = dir / "saved.json";
+    auto saved = lfs::core::param::save_training_parameters_to_json(**parsed, saved_path);
+    ASSERT_TRUE(saved.has_value()) << saved.error();
+    auto reloaded = lfs::core::param::read_training_parameters_from_json(saved_path);
+    ASSERT_TRUE(reloaded.has_value()) << reloaded.error().user_message();
+    ASSERT_TRUE(reloaded->cropbox.has_value());
+    ASSERT_TRUE(reloaded->cropbox_rotation.has_value());
+    EXPECT_EQ(reloaded->cropbox.value(), (*parsed)->cropbox.value());
+    EXPECT_EQ(reloaded->cropbox_rotation.value(), (*parsed)->cropbox_rotation.value());
+
+    // Invalid cropbox fails cleanly.
+    const auto bad_path = dir / "bad.json";
+    auto bad_config = config;
+    bad_config["cropbox"] = {10.0f, -20.0f, -2.0f, 10.0f, 40.0f, 18.0f};
+    std::ofstream(bad_path) << bad_config.dump(2);
+    const auto bad_str = bad_path.string();
+    const char* bad_argv[] = {
+        "LichtFeld-Studio", "--headless",
+        "-d", data_path.c_str(), "-o", output_path.c_str(),
+        "--config", bad_str.c_str()};
+    EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(bad_argv)), bad_argv));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
