@@ -22,6 +22,15 @@
           <button class="btn btn--secondary ep-small-btn" data-attrif-disabled="mesh_active" data-event-click="mesh_choose_file">@tr:mesh.choose_file</button>
         </div>
       </div>
+      <div data-if="!mesh_use_file" class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.surface_method">
+        <span class="setting-row__label-col">@tr:mesh.surface_method</span>
+        <div class="setting-row__control-col setting-row__control-col--fill">
+          <select data-value="mesh_surface_method">
+            <option value="0">@tr:mesh.surface.uniform</option>
+            <option value="1">@tr:mesh.surface.adaptive</option>
+          </select>
+        </div>
+      </div>
       <div id="mesh-shared-fields"></div>
       <div id="mesh-fields" data-if="!mesh_use_file"></div>
       <div data-if="!mesh_use_file" class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.simplify_seam_thinning">

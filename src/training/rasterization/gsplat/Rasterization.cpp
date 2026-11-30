@@ -103,6 +103,7 @@ namespace gsplat_lfs {
             __LAUNCH_KERNEL__(3)
             __LAUNCH_KERNEL__(4)
             __LAUNCH_KERNEL__(5)
+            __LAUNCH_KERNEL__(6)
             __LAUNCH_KERNEL__(8)
             __LAUNCH_KERNEL__(9)
             __LAUNCH_KERNEL__(16)
@@ -293,7 +294,7 @@ namespace gsplat_lfs {
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
 
         // Determine output channels based on render mode
-        // render_mode: 0=RGB, 1=D, 2=ED, 3=RGB_D, 4=RGB_ED
+        // render_mode: 0=RGB, 1=D, 2=ED, 3=RGB_D, 4=RGB_ED, 6=BAND
         uint32_t channels = 3; // Default RGB
         if (render_mode == 1 || render_mode == 2) {
             channels = 1; // Depth only
@@ -301,6 +302,8 @@ namespace gsplat_lfs {
             channels = 4; // RGB + Depth
         } else if (render_mode == 5) {
             channels = 8;
+        } else if (render_mode == 6) {
+            channels = 6; // coverage, c0, c1
         }
 
         // Use scales directly (scaling_modifier should be applied by caller if needed)
@@ -328,7 +331,7 @@ namespace gsplat_lfs {
         // pairs, so it is queued before the intersection waits on the host for their count.
         {
             GutProfScope prof_sh(GutProfStage::ShGeomFwd, stream);
-            if (render_mode == 0 || render_mode >= 3) {
+            if (render_mode == 0 || (render_mode >= 3 && render_mode != 6)) {
                 if (sh_degree > 0) {
                     compute_view_dirs(means, reference, C, N, result.dirs, stream);
                 }
@@ -342,8 +345,8 @@ namespace gsplat_lfs {
             }
         }
 
-        const float* render_backgrounds = (render_mode == 1 || render_mode == 2) ? nullptr : backgrounds;
-        const float* render_bg_images = (render_mode == 1 || render_mode == 2) ? nullptr : bg_images;
+        const float* render_backgrounds = (render_mode == 1 || render_mode == 2 || render_mode == 6) ? nullptr : backgrounds;
+        const float* render_bg_images = (render_mode == 1 || render_mode == 2 || render_mode == 6) ? nullptr : bg_images;
 
         // A tile batch is intersected again for its backward, so pruning its keys would be lost.
         auto render = [&](const IntersectTileResult& batch, TileRange tiles) {
@@ -351,7 +354,7 @@ namespace gsplat_lfs {
             const bool use_keys32 = batch.isect_keys32 != nullptr;
             const bool prune = batch.sub_tile_masks && tiles.end == UINT32_MAX && use_contributor_pruning();
             const bool micro_ok = tiles.end == UINT32_MAX && C == 1 &&
-                                  tile_size % kCullSubTile == 0 && channels <= 8 &&
+                                  tile_size % kCullSubTile == 0 && channels <= 8 && channels != 6 &&
                                   use_micro_forward_enabled();
             result.isect_ids = batch.isect_ids;
             result.isect_keys32 = batch.isect_keys32;

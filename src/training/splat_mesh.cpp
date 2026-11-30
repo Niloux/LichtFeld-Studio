@@ -3,6 +3,9 @@
 #define NOMINMAX
 #include "splat_mesh.hpp"
 #include "splat_mesh_parallel.hpp"
+#include "adaptive_sample.hpp"
+#include "delaunay/Delaunay3D.h"
+#include "delaunay/MarchingTets.h"
 
 #if defined(_WIN32)
 #  include <windows.h>
@@ -46,6 +49,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <meshoptimizer.h>
 #include <stb_image_write.h>
 #include <mutex>
@@ -112,9 +116,9 @@ namespace lfs::training {
         // Automatic texel size, as a fraction of the voxel: a quarter keeps the pages finer than the
         // surface the voxel resolved, which is what the photos can still add over the mesh itself.
         constexpr float kAutoTexelVoxels = .25f;
-        // Automatic hole perimeter, as a multiple of the voxel: a gap narrower than twenty voxels is
+        // Automatic hole perimeter, as a multiple of the voxel: a gap narrower than fifty voxels is
         // a sampling hole, while a wider one is surface no view ever fused.
-        constexpr float kAutoHolePerimeterVoxels = 20.f;
+        constexpr float kAutoHolePerimeterVoxels = 50.f;
         // A rim edge longer than this many voxels is not a sampling gap inside a fused patch: either
         // the topology pass deleted faces around it, or several boundary loops meet at one vertex
         // and the walk stitched them together. Filling such a loop throws a sliver across the
@@ -939,6 +943,27 @@ namespace lfs::training {
                 }
             }
             return depth.contiguous();
+        }
+
+        // The per-pixel occupancy line the reference field reads: the coverage the first surface's
+        // profile reaches (m0) and the line c0, c1 whose square gives that profile at any depth. The
+        // line is fitted to the band sums of the first surface alone, so a ray that crosses a gap to a
+        // second surface cannot pull the field across the gap.
+        struct ViewMoments {
+            Tensor m0, c0, c1;
+        };
+
+        [[nodiscard]] ViewMoments render_moments(core::Camera& camera, core::SplatData& model, cudaStream_t stream) {
+            Tensor background;
+            auto forward = gsplat_rasterize_forward(camera, model, background, 0, 0, 0, 0, 1.f, false,
+                                                    GsplatRenderMode::BAND, true);
+            if (!forward)
+                throw collisionError("mesh.render_failed", forward.error(), ErrorCode::Internal);
+            const cudaStream_t render_stream = forward->second.stream;
+            core::GlobalArenaManager::instance().get_arena().end_frame(forward->second.frame_id, render_stream);
+            LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(render_stream), "Mesh moments render");
+            const Tensor& line = forward->first.image; // [3, H, W]: coverage, c0, c1
+            return ViewMoments{line.slice(0, 0, 1), line.slice(0, 1, 2), line.slice(0, 2, 3)};
         }
 
         // Not through the loader's cache of re-encoded JPEGs: a second load of a photo from it can return
@@ -2604,6 +2629,295 @@ namespace lfs::training {
     }
 
     namespace {
+        constexpr float kQualityFlipFlatCos = 0.93969262f;   // quads within 20 deg
+        constexpr float kQualitySmoothFlatCos = 0.86602540f; // 1-rings within 30 deg
+        constexpr float kQualityAngleFloorCos = 0.86602540f; // cos 30 deg
+    } // namespace
+
+    size_t improve_splat_mesh_quality(SplatMesh& mesh, const int iters, const int thread_limit) {
+        const int nv = static_cast<int>(mesh.vertices.size());
+        const long nf = static_cast<long>(mesh.faces.size());
+        if (iters <= 0 || nv == 0 || nf == 0)
+            return 0;
+        auto& V = mesh.vertices;
+        auto& F = mesh.faces;
+        using A3 = std::array<float, 3>;
+        const auto sub = [](const A3& a, const A3& b) { return A3{a[0] - b[0], a[1] - b[1], a[2] - b[2]}; };
+        const auto crs = [](const A3& a, const A3& b) {
+            return A3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+        };
+        const auto dt = [](const A3& a, const A3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+        const auto len = [&](const A3& a) { return std::sqrt(dt(a, a)); };
+        const auto fnormal = [&](const std::array<int32_t, 3>& f) {
+            return crs(sub(V[f[1]], V[f[0]]), sub(V[f[2]], V[f[0]]));
+        };
+        const auto min_angle_cos = [&](const int a, const int b, const int c) -> float {
+            const auto d2 = [&](const int p, const int q) { const A3 e = sub(V[p], V[q]); return dt(e, e); };
+            const float la = d2(b, c), lb = d2(c, a), lc = d2(a, b);
+            const auto co = [](const float opp, const float s1, const float s2) {
+                const float dn = 2.f * std::sqrt(s1 * s2);
+                return dn > 1e-30f ? (s1 + s2 - opp) / dn : 1.f;
+            };
+            return std::max(co(la, lb, lc), std::max(co(lb, lc, la), co(lc, la, lb)));
+        };
+        const auto erase_face = [](std::vector<int32_t>& list, const int32_t t) {
+            for (size_t i = 0; i < list.size(); ++i)
+                if (list[i] == t) { list[i] = list.back(); list.pop_back(); return; }
+        };
+
+        size_t total_flips = 0, total_moved = 0;
+        std::vector<std::vector<int32_t>> vt(static_cast<size_t>(nv));
+        std::vector<int> val(static_cast<size_t>(nv));
+        std::vector<char> is_bnd(static_cast<size_t>(nv));
+        for (int pass = 0; pass < iters; ++pass) {
+            for (auto& s : vt) s.clear();
+            for (long t = 0; t < nf; ++t)
+                for (int k = 0; k < 3; ++k) vt[static_cast<size_t>(F[t][k])].push_back(static_cast<int32_t>(t));
+            const auto faces_with = [&](const int a, const int b, int* out) {
+                int n = 0;
+                for (const int32_t t : vt[static_cast<size_t>(a)]) {
+                    const auto& f = F[t];
+                    if (f[0] == b || f[1] == b || f[2] == b) { if (n < 2) out[n] = t; ++n; }
+                }
+                return n;
+            };
+
+            detail::parallel_for(static_cast<size_t>(nv), thread_limit, [&](const size_t vi) {
+                int nb[64], cnt[64], m = 0;
+                bool bnd = false, over = false;
+                for (const int32_t t : vt[vi])
+                    for (int k = 0; k < 3; ++k) {
+                        const int w = F[t][k];
+                        if (w == static_cast<int>(vi)) continue;
+                        int j = 0;
+                        while (j < m && nb[j] != w) ++j;
+                        if (j == m) { if (m == 64) { over = true; continue; } nb[m] = w; cnt[m++] = 0; }
+                        ++cnt[j];
+                    }
+                for (int j = 0; j < m; ++j) bnd = bnd || cnt[j] == 1;
+                val[vi] = m;
+                is_bnd[vi] = static_cast<char>(bnd || over);
+            });
+
+            // Edge flips go from the face that runs the edge in winding order, so each edge is visited once.
+            size_t flips = 0;
+            const auto ideal = [&](const int v) { return is_bnd[static_cast<size_t>(v)] ? 4 : 6; };
+            const auto sq = [](const int x) { return x * x; };
+            for (long t0 = 0; t0 < nf; ++t0)
+                for (int k = 0; k < 3; ++k) {
+                    const auto f0 = F[t0];
+                    const int aa = f0[k], bb = f0[(k + 1) % 3], c = f0[(k + 2) % 3];
+                    if (aa > bb) continue;
+                    int tt[2];
+                    if (faces_with(aa, bb, tt) != 2) continue;
+                    const int t1 = tt[0] == static_cast<int>(t0) ? tt[1] : tt[0];
+                    const auto f1 = F[t1];
+                    int d = -1, dir = 0;
+                    for (int j = 0; j < 3; ++j) {
+                        if (f1[j] != aa && f1[j] != bb) d = f1[j];
+                        if (f1[j] == bb && f1[(j + 1) % 3] == aa) dir = 1;
+                    }
+                    if (d < 0 || d == c || dir != 1) continue;
+                    int dummy[2];
+                    if (faces_with(c, d, dummy) > 0) continue;
+                    const int before = sq(val[aa] - ideal(aa)) + sq(val[bb] - ideal(bb)) +
+                                       sq(val[c] - ideal(c)) + sq(val[d] - ideal(d));
+                    const int after = sq(val[aa] - 1 - ideal(aa)) + sq(val[bb] - 1 - ideal(bb)) +
+                                      sq(val[c] + 1 - ideal(c)) + sq(val[d] + 1 - ideal(d));
+                    if (after >= before || val[aa] <= 3 || val[bb] <= 3) continue;
+                    const A3 n0 = fnormal({aa, bb, c}), n1 = fnormal({bb, aa, d});
+                    const A3 m0 = fnormal({c, d, bb}), m1 = fnormal({d, c, aa});
+                    const float l0 = len(n0), l1 = len(n1), k0 = len(m0), k1 = len(m1);
+                    if (k0 < 1e-20f || k1 < 1e-20f) continue;
+                    if (dt(n0, n1) < kQualityFlipFlatCos * l0 * l1 || dt(m0, m1) < kQualityFlipFlatCos * k0 * k1 ||
+                        dt(m0, n0) <= 0.f || dt(m1, n0) <= 0.f) continue;
+                    const float old_worst = std::max(min_angle_cos(aa, bb, c), min_angle_cos(bb, aa, d));
+                    const float new_worst = std::max(min_angle_cos(c, d, bb), min_angle_cos(d, c, aa));
+                    if (new_worst > kQualityAngleFloorCos && new_worst >= old_worst) continue;
+                    F[t0] = {c, d, bb};
+                    F[t1] = {d, c, aa};
+                    erase_face(vt[static_cast<size_t>(aa)], static_cast<int32_t>(t0));
+                    erase_face(vt[static_cast<size_t>(bb)], static_cast<int32_t>(t1));
+                    vt[static_cast<size_t>(c)].push_back(static_cast<int32_t>(t1));
+                    vt[static_cast<size_t>(d)].push_back(static_cast<int32_t>(t0));
+                    --val[aa]; --val[bb]; ++val[c]; ++val[d];
+                    ++flips;
+                }
+
+            // Tangential relaxation toward the area-weighted 1-ring centroid, on nearly flat rings only.
+            // A full Laplacian step also takes out the height noise the sparse field leaves at the scale
+            // of one triangle.
+            constexpr float normal_weight = 1.f;
+            std::vector<A3> cent(static_cast<size_t>(nv), A3{0.f, 0.f, 0.f});
+            std::vector<A3> vnorm(static_cast<size_t>(nv), A3{0.f, 0.f, 0.f});
+            std::vector<float> wsum(static_cast<size_t>(nv), 0.f);
+            detail::parallel_for(static_cast<size_t>(nv), thread_limit, [&](const size_t vi) {
+                for (const int32_t t : vt[vi]) {
+                    const auto& f = F[t];
+                    const A3 n = fnormal(f);
+                    const float area = .5f * len(n);
+                    for (int x = 0; x < 3; ++x) {
+                        cent[vi][x] += area * (V[f[0]][x] + V[f[1]][x] + V[f[2]][x]) / 3.f;
+                        vnorm[vi][x] += n[x];
+                    }
+                    wsum[vi] += area;
+                }
+            });
+            std::vector<A3> newV = V;
+            detail::parallel_for(static_cast<size_t>(nv), thread_limit, [&](const size_t vi) {
+                if (is_bnd[vi] || wsum[vi] <= 1e-30f) return;
+                const float ln = len(vnorm[vi]);
+                if (ln < 1e-20f) return;
+                const A3 n{vnorm[vi][0] / ln, vnorm[vi][1] / ln, vnorm[vi][2] / ln};
+                bool flat = true;
+                for (const int32_t t : vt[vi]) {
+                    const A3 fn = fnormal(F[t]);
+                    flat = flat && dt(fn, n) > kQualitySmoothFlatCos * len(fn);
+                }
+                if (!flat) return;
+                const A3 dir{cent[vi][0] / wsum[vi] - V[vi][0], cent[vi][1] / wsum[vi] - V[vi][1],
+                             cent[vi][2] / wsum[vi] - V[vi][2]};
+                const float dn = dt(dir, n);
+                for (int x = 0; x < 3; ++x)
+                    newV[vi][x] = V[vi][x] + .5f * (dir[x] + (normal_weight - 1.f) * dn * n[x]);
+            });
+            // A move is undone where it would flip or flatten one of its incident faces.
+            std::vector<char> back(static_cast<size_t>(nv), 0);
+            for (long t = 0; t < nf; ++t) {
+                const auto& f = F[t];
+                const A3 no = fnormal(f);
+                const A3 nn = crs(sub(newV[f[1]], newV[f[0]]), sub(newV[f[2]], newV[f[0]]));
+                const float lo = len(no), lnn = len(nn);
+                if (lnn < 1e-20f || (lo > 1e-20f && dt(no, nn) <= 0.f))
+                    for (int x = 0; x < 3; ++x) back[static_cast<size_t>(f[x])] = 1;
+            }
+            size_t moved = 0;
+            for (int v = 0; v < nv; ++v) {
+                if (back[static_cast<size_t>(v)] || newV[static_cast<size_t>(v)] == V[static_cast<size_t>(v)])
+                    continue;
+                V[static_cast<size_t>(v)] = newV[static_cast<size_t>(v)];
+                ++moved;
+            }
+            total_flips += flips;
+            total_moved += moved;
+            if (flips == 0 && moved == 0) break;
+        }
+        if (total_flips == 0 && total_moved == 0)
+            LOG_INFO("Mesh: quality pass found nothing to change");
+        return total_moved;
+    }
+
+    // A 2-ring Taubin position average, the same low-pass the uniform grid's surface nets gets for free
+    // by placing each vertex at the mean of its cell's edge crossings. The sparse Delaunay triangles
+    // carry millimetre height noise on an otherwise flat floor, and averaging a vertex over its two
+    // rings is what takes that out; the lambda/mu pair keeps the average from shrinking the surface.
+    // Boundary vertices stay put so open rims do not pull in, and a move is undone where it would flip
+    // or flatten an incident face. A caller can disable the pass by passing iters 0.
+    size_t smooth_splat_mesh_positions(SplatMesh& mesh, const int iters, const int thread_limit) {
+        const int nv = static_cast<int>(mesh.vertices.size());
+        const long nf = static_cast<long>(mesh.faces.size());
+        if (iters <= 0 || nv == 0 || nf == 0)
+            return 0;
+        auto& V = mesh.vertices;
+        auto& F = mesh.faces;
+        using A3 = std::array<float, 3>;
+
+        // Adjacency, with one entry per incident face so a neighbour seen once marks a boundary edge.
+        std::vector<std::vector<int32_t>> adj(static_cast<size_t>(nv));
+        for (long t = 0; t < nf; ++t)
+            for (int k = 0; k < 3; ++k) {
+                const int a = F[t][k], b = F[t][(k + 1) % 3];
+                adj[static_cast<size_t>(a)].push_back(b);
+                adj[static_cast<size_t>(b)].push_back(a);
+            }
+
+        // The 1 + 2 ring of every vertex, deduplicated, and whether the vertex sits on an open rim.
+        std::vector<std::vector<int32_t>> nbr(static_cast<size_t>(nv));
+        std::vector<char> is_bnd(static_cast<size_t>(nv), 0);
+        thread_local std::vector<int32_t> stamp;
+        thread_local int32_t cur = 0;
+        detail::parallel_for(static_cast<size_t>(nv), thread_limit, [&](const size_t vi) {
+            // Each worker owns its stamp buffer, so it is sized on first use inside the worker.
+            if (static_cast<int>(stamp.size()) < nv)
+                stamp.assign(static_cast<size_t>(nv), -1);
+            const auto& av = adj[vi];
+            int32_t r1[64];
+            int cnt[64];
+            int m = 0;
+            bool bnd = false;
+            for (const int32_t w : av) {
+                int j = 0;
+                while (j < m && r1[j] != w) ++j;
+                if (j == m) {
+                    if (m == 64) { bnd = true; continue; }
+                    r1[m] = w;
+                    cnt[m++] = 0;
+                }
+                ++cnt[j];
+            }
+            for (int j = 0; j < m; ++j) bnd = bnd || cnt[j] == 1;
+            is_bnd[vi] = static_cast<char>(bnd);
+            ++cur;
+            stamp[vi] = cur;
+            auto& out = nbr[vi];
+            for (int j = 0; j < m; ++j) {
+                stamp[static_cast<size_t>(r1[j])] = cur;
+                out.push_back(r1[j]);
+            }
+            for (int j = 0; j < m; ++j)
+                for (const int32_t w : adj[static_cast<size_t>(r1[j])])
+                    if (stamp[static_cast<size_t>(w)] != cur) {
+                        stamp[static_cast<size_t>(w)] = cur;
+                        out.push_back(w);
+                    }
+        });
+
+        const auto crs = [](const A3& a, const A3& b) {
+            return A3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+        };
+        const auto sub = [](const A3& a, const A3& b) { return A3{a[0] - b[0], a[1] - b[1], a[2] - b[2]}; };
+        const auto dt = [](const A3& a, const A3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+        const auto fnormal = [&](const std::array<int32_t, 3>& f) {
+            return crs(sub(V[f[1]], V[f[0]]), sub(V[f[2]], V[f[0]]));
+        };
+        constexpr float kLambda = .5f, kMu = -.53f;
+        size_t total_moved = 0;
+        for (int pass = 0; pass < 2 * iters; ++pass) {
+            const float step = (pass % 2 == 0) ? kLambda : kMu;
+            std::vector<A3> newV = V;
+            detail::parallel_for(static_cast<size_t>(nv), thread_limit, [&](const size_t vi) {
+                if (is_bnd[vi] || nbr[vi].empty())
+                    return;
+                A3 avg{0.f, 0.f, 0.f};
+                for (const int32_t w : nbr[vi])
+                    for (int x = 0; x < 3; ++x) avg[x] += V[static_cast<size_t>(w)][x];
+                const float inv = 1.f / static_cast<float>(nbr[vi].size());
+                for (int x = 0; x < 3; ++x)
+                    newV[vi][x] = V[vi][x] + step * (avg[x] * inv - V[vi][x]);
+            });
+            // Undo a move that flips or collapses one of the faces it touches.
+            std::vector<char> back(static_cast<size_t>(nv), 0);
+            for (long t = 0; t < nf; ++t) {
+                const auto& f = F[t];
+                const A3 no = fnormal(f);
+                const A3 nn = crs(sub(newV[f[1]], newV[f[0]]), sub(newV[f[2]], newV[f[0]]));
+                const float lo = dt(no, no), ln = dt(nn, nn);
+                if (ln < 1e-20f || (lo > 1e-20f && dt(no, nn) <= 0.f))
+                    for (int x = 0; x < 3; ++x) back[static_cast<size_t>(f[x])] = 1;
+            }
+            size_t moved = 0;
+            for (int v = 0; v < nv; ++v) {
+                if (back[static_cast<size_t>(v)] || newV[static_cast<size_t>(v)] == V[static_cast<size_t>(v)])
+                    continue;
+                V[static_cast<size_t>(v)] = newV[static_cast<size_t>(v)];
+                ++moved;
+            }
+            total_moved += moved;
+        }
+        return total_moved;
+    }
+
+    namespace {
         // Orders mesh.faces so that each returned range of up to max_faces and max_extent is a compact piece of space.
         void split_faces(SplatMesh& mesh, const size_t first, const size_t last, const size_t max_faces, const float max_extent, const int threads_left,
                          std::vector<std::pair<size_t, size_t>>& ranges, std::mutex& ranges_mutex) {
@@ -3494,10 +3808,664 @@ namespace lfs::training {
         }
 
         // The surface from the depth of the views: fused, cleaned up, colored at its vertices and reduced.
+        // Tetrahedralizes the splat centres plus the camera centres and samples every view at them. No
+        // voxel grid: the surface's density follows the splats, so the cost follows the gaussians rather
+        // than the scene volume.
+        void adaptive_fill_surface(SplatMesh& mesh, core::SplatData& model, const std::span<core::Camera* const> views,
+                                   const core::SplatMeshSettings& settings, cudaStream_t stream, const std::stop_token stop,
+                                   const core::ProgressCallback& progress, const float geometry_share) {
+            const auto stage = [](const std::string_view key, const char* diagnostic) {
+                return std::string(core::collisionStage(key, diagnostic));
+            };
+            const size_t gaussians = model.size();
+            // Seven points per Gaussian: the centre plus the six axis ends, as the reference extracts them.
+            // A single centre leaves the surface to be interpolated between distant splats.
+            constexpr int kSamplesPerGaussian = 7;
+            constexpr float iso = .5f;
+            constexpr float kAlphaThreshold = 1.f / 255.f;
+            mesh.voxel_size = settings.voxel_size;
+            mesh.truncation = settings.band();
+            mesh.views = views.size();
+
+            auto step = Clock::now();
+            // Each Gaussian is sampled at its centre and at its axis ends, sized by the opacity that makes
+            // it visible: seven points that bracket the shell the iso-surface sits on. Centres alone leave
+            // the surface to be interpolated between distant splats, which is what bridges a lamp to the
+            // wall behind it and spikes a lone splat into free space.
+            auto means = model.means().cpu().contiguous();
+            auto opacity = model.get_opacity().cpu().contiguous();
+            auto rotation = model.get_rotation().cpu().contiguous();
+            auto scaling = model.get_scaling().cpu().contiguous();
+            const float* centre = means.ptr<float>();
+            const float* alpha = opacity.ptr<float>();
+            const float* quat = rotation.ptr<float>();
+            const float* scale = scaling.ptr<float>();
+            // A plane is flat, so its Gaussians are flat, and a flat Gaussian's density is a thin sheet
+            // rather than a volume. The static term damps a disc's opacity by how thin it is, so it keeps
+            // the sheet's surface without turning the disc into a solid slab on either side. The limit is
+            // the thickness, in metres, below which the damping starts.
+            constexpr float solid_thickness = .05f;
+            std::vector<float> g_mean, g_axes, g_invs2, g_k2, g_opac, g_solid;
+            std::vector<float> cloud;
+            cloud.reserve(size_t(gaussians) * kSamplesPerGaussian * 3);
+            g_mean.reserve(size_t(gaussians) * 3);
+            g_axes.reserve(size_t(gaussians) * 9);
+            g_invs2.reserve(size_t(gaussians) * 3);
+            g_k2.reserve(gaussians);
+            g_opac.reserve(gaussians);
+            double sum[3] = {0., 0., 0.}, sum2[3] = {0., 0., 0.};
+            float bmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, bmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            size_t kept = 0;
+            for (size_t i = 0; i < gaussians; ++i) {
+                const float a = alpha[i];
+                if (!(a > kAlphaThreshold))
+                    continue; // a splat this faint never reaches the surface
+                ++kept;
+                const float* m = &centre[3 * i];
+                const float k2 = 2.f * std::log(a / kAlphaThreshold);
+                const float reach = std::sqrt(std::max(k2, 0.f)) * 2.5f;
+                float w = quat[4 * i + 0], x = quat[4 * i + 1], y = quat[4 * i + 2], z = quat[4 * i + 3];
+                const float n = 1.f / std::sqrt(std::max(w * w + x * x + y * y + z * z, 1e-20f));
+                w *= n; x *= n; y *= n; z *= n;
+                const float s0 = scale[3 * i], s1 = scale[3 * i + 1], s2 = scale[3 * i + 2];
+                const float lo = .25f * std::max({s0, s1, s2});
+                const float d[3] = {reach * std::max(s0, lo), reach * std::max(s1, lo), reach * std::max(s2, lo)};
+                const float ax[3][3] = {{1.f - 2.f * (y * y + z * z), 2.f * (x * y + w * z), 2.f * (x * z - w * y)},
+                                        {2.f * (x * y - w * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z + w * x)},
+                                        {2.f * (x * z + w * y), 2.f * (y * z - w * x), 1.f - 2.f * (x * x + y * y)}};
+                cloud.insert(cloud.end(), {m[0], m[1], m[2]});
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int sign = -1; sign <= 1; sign += 2)
+                        cloud.insert(cloud.end(), {m[0] + float(sign) * ax[axis][0] * d[axis],
+                                                   m[1] + float(sign) * ax[axis][1] * d[axis],
+                                                   m[2] + float(sign) * ax[axis][2] * d[axis]});
+                g_mean.insert(g_mean.end(), {m[0], m[1], m[2]});
+                g_axes.insert(g_axes.end(), {ax[0][0], ax[0][1], ax[0][2], ax[1][0], ax[1][1], ax[1][2],
+                                             ax[2][0], ax[2][1], ax[2][2]});
+                const float e0 = std::max(s0, 1e-8f), e1 = std::max(s1, 1e-8f), e2 = std::max(s2, 1e-8f);
+                g_invs2.insert(g_invs2.end(), {1.f / (e0 * e0), 1.f / (e1 * e1), 1.f / (e2 * e2)});
+                g_k2.push_back(k2);
+                const float thick = std::min(std::min(e0, std::min(e1, e2)) / std::max({e0, e1, e2}), 1.f);
+                g_solid.push_back(std::min(thick / solid_thickness, 1.f));
+                g_opac.push_back(std::min(thick / solid_thickness, 1.f) * a);
+                for (int a2 = 0; a2 < 3; ++a2) {
+                    sum[a2] += double(m[a2]);
+                    sum2[a2] += double(m[a2]) * double(m[a2]);
+                    bmin[a2] = std::min(bmin[a2], m[a2]);
+                    bmax[a2] = std::max(bmax[a2], m[a2]);
+                }
+            }
+            if (kept == 0)
+                throw collisionError("mesh.empty", "No Gaussians above the opacity threshold");
+            {
+                // How much the flat-Gaussian damping takes off the density term: if the median is below
+                // the iso, the static half can never make a point solid on its own.
+                std::vector<float> solid(g_solid);
+                std::nth_element(solid.begin(), solid.begin() + solid.size() / 2, solid.end());
+                size_t below = 0;
+                for (const float s : solid)
+                    below += s < iso;
+                LOG_INFO("Mesh: static damping median {:.2f}, {} of {} Gaussians below the {} iso (thickness limit {})",
+                         solid[solid.size() / 2], below, solid.size(), iso, solid_thickness);
+            }
+            const int first_obs = int(cloud.size() / 3);
+            const int total = first_obs + int(views.size());
+            std::vector<double> points(size_t(3) * total);
+            std::transform(cloud.begin(), cloud.end(), points.begin(), [](const float v) { return double(v); });
+            cloud.clear();
+            cloud.shrink_to_fit();
+            // The cameras join the triangulation as free vertices, so the hull extends past the splats
+            // instead of closing a surface over the open space just outside them.
+            for (size_t c = 0; c < views.size(); ++c) {
+                auto matrix = views[c]->world_view_transform().cpu().contiguous();
+                const float* m = matrix.ptr<float>(); // its transpose rotates a direction back to the world
+                double* p = &points[3 * (size_t(first_obs) + c)];
+                p[0] = -double(m[0] * m[3] + m[4] * m[7] + m[8] * m[11]);
+                p[1] = -double(m[1] * m[3] + m[5] * m[7] + m[9] * m[11]);
+                p[2] = -double(m[2] * m[3] + m[6] * m[7] + m[10] * m[11]);
+            }
+            core::reportProgress(stop, progress, geometry_share * .1f, stage("mesh.stage_delaunay", "Tetrahedralizing"));
+            LOG_INFO("Mesh: tetrahedralizing {} samples ({} of {} Gaussians above {:.4g}, {} per Gaussian) and {} cameras",
+                     first_obs, kept, gaussians, kAlphaThreshold, kSamplesPerGaussian, views.size());
+            auto triangulation = delaunay3d::compute_delaunay_3d(points.data(), total, 0, false);
+            const int64_t tetrahedra = triangulation.nb_cells;
+            mesh.seconds_render = seconds_since(step);
+            LOG_INFO("Mesh: {} tetrahedra in {:.2f}s", tetrahedra, mesh.seconds_render);
+            if (tetrahedra == 0)
+                throw collisionError("mesh.empty", "No tetrahedra over these splats");
+            // float(double(f)) == f, so this copy is exact and gives every vertex one array, cameras included.
+            std::vector<float> pts_f(points.begin(), points.end());
+            points.clear();
+            points.shrink_to_fit();
+            const uint32_t* corners = triangulation.cell_vertices.data();
+
+            // The view-independent half of the field: the Gaussians' own density, which no camera's depth can
+            // vote away. Without it the ground is only what the cameras happen to read at grazing angles, and
+            // a low-frequency bulge is what an under-read looks like. One LBVH leaf per Gaussian, in Morton
+            // order; the tree and its boxes are built here, the queries run on the device.
+            AdaptiveStaticScene static_scene;
+            static_scene.leaves = int(kept);
+            static_scene.nodes = std::max(int(kept) - 1, 0);
+            static_scene.alpha_threshold = kAlphaThreshold;
+            DeviceArray<float> leaf_mean_d(size_t(3) * kept, stream);
+            DeviceArray<float> leaf_axes_d(size_t(9) * kept, stream);
+            DeviceArray<float> leaf_invs2_d(size_t(3) * kept, stream);
+            DeviceArray<float> leaf_k2_d(kept, stream);
+            DeviceArray<float> leaf_opac_d(kept, stream);
+            DeviceArray<float> leaf_min_d(size_t(3) * kept, stream);
+            DeviceArray<float> leaf_max_d(size_t(3) * kept, stream);
+            DeviceArray<int> internal_d(size_t(2) * size_t(static_scene.nodes), stream);
+            DeviceArray<float> node_min_d(size_t(3) * size_t(static_scene.nodes), stream);
+            DeviceArray<float> node_max_d(size_t(3) * size_t(static_scene.nodes), stream);
+            {
+                const size_t leaves = kept;
+                const int nodes = static_scene.nodes;
+                const auto static_step = Clock::now();
+                // Coordinate remap: identity near the origin, ~ x^(1/k) far out, so a few distant Gaussians
+                // do not starve the near region of resolution in the tree. Mirrors the reference's.
+                const auto remap = [](const float v, const float rel) {
+                    constexpr float k = 2.5f;
+                    return k * std::sinh((1.f / k) * std::asinh(v / rel)) * rel;
+                };
+                const auto expand_bits = [](uint64_t v) {
+                    v &= 0x1fffffULL;
+                    v = (v | (v << 32)) & 0x1f00000000ffffULL;
+                    v = (v | (v << 16)) & 0x1f0000ff0000ffULL;
+                    v = (v | (v << 8)) & 0x100f00f00f00f00fULL;
+                    v = (v | (v << 4)) & 0x10c30c30c30c30c3ULL;
+                    v = (v | (v << 2)) & 0x1249249249249249ULL;
+                    return v;
+                };
+                double cmean[3] = {0., 0., 0.};
+                double var = 0.;
+                for (int a = 0; a < 3; ++a) {
+                    cmean[a] = sum[a] / double(leaves);
+                    var += std::max(sum2[a] - double(leaves) * cmean[a] * cmean[a], 0.);
+                }
+                // The rel_scale is the RMS spread of the centroids: the scene's own core scale.
+                const float rel = float(std::max(1e-6, std::sqrt(var / (3. * double(leaves)))));
+                float rmin[3], rinv[3];
+                for (int a = 0; a < 3; ++a) {
+                    const float lo = remap(bmin[a], rel), hi = remap(bmax[a], rel);
+                    rmin[a] = lo;
+                    rinv[a] = 1.f / std::max(hi - lo, 1e-12f);
+                }
+                const float mscale = float((1u << 21) - 1);
+                std::vector<uint64_t> morton(leaves);
+                std::vector<int> order(leaves);
+                for (size_t kp = 0; kp < leaves; ++kp) {
+                    const float* m = &g_mean[3 * kp];
+                    const auto code = [&](const int a) {
+                        const float c = std::min(std::max((remap(m[a], rel) - rmin[a]) * rinv[a], 0.f), 1.f);
+                        return expand_bits(uint64_t(c * mscale));
+                    };
+                    morton[kp] = (code(0) << 2) | (code(1) << 1) | code(2);
+                    order[kp] = int(kp);
+                }
+                std::sort(order.begin(), order.end(),
+                          [&](const int a, const int b) { return morton[size_t(a)] < morton[size_t(b)]; });
+                std::vector<uint64_t> msorted(leaves);
+                for (size_t kp = 0; kp < leaves; ++kp)
+                    msorted[kp] = morton[size_t(order[kp])];
+                morton.clear();
+                morton.shrink_to_fit();
+                std::vector<float> leaf_mean(size_t(3) * leaves), leaf_axes(size_t(9) * leaves);
+                std::vector<float> leaf_invs2(size_t(3) * leaves), leaf_k2(leaves), leaf_opac(leaves);
+                std::vector<float> leaf_min(size_t(3) * leaves), leaf_max(size_t(3) * leaves);
+                for (size_t kp = 0; kp < leaves; ++kp) {
+                    const size_t g = size_t(order[kp]);
+                    std::copy_n(&g_mean[3 * g], 3, &leaf_mean[3 * kp]);
+                    std::copy_n(&g_axes[9 * g], 9, &leaf_axes[9 * kp]);
+                    std::copy_n(&g_invs2[3 * g], 3, &leaf_invs2[3 * kp]);
+                    leaf_k2[kp] = g_k2[g];
+                    leaf_opac[kp] = g_opac[g];
+                    // The leaf box reaches the cutoff radius along the axes of R diag(sigma^2) R^T: the box
+                    // of the ellipsoid is its diagonal's square roots, not the largest sigma.
+                    const float* ax = &g_axes[9 * g];
+                    const float* is = &g_invs2[3 * g];
+                    const float s2[3] = {1.f / is[0], 1.f / is[1], 1.f / is[2]};
+                    const float k = std::sqrt(std::max(g_k2[g], 0.f));
+                    for (int a = 0; a < 3; ++a) {
+                        const float diag = ax[a] * ax[a] * s2[0] + ax[3 + a] * ax[3 + a] * s2[1] +
+                                           ax[6 + a] * ax[6 + a] * s2[2];
+                        const float bound = k * std::sqrt(std::max(diag, 0.f));
+                        leaf_min[3 * kp + a] = leaf_mean[3 * kp + a] - bound;
+                        leaf_max[3 * kp + a] = leaf_mean[3 * kp + a] + bound;
+                    }
+                }
+                std::vector<int> internal(size_t(2) * size_t(nodes), 0);
+                const int n = int(leaves);
+                // Karras' single-level radix tree over the sorted Morton codes. Leaves are the sorted
+                // positions themselves, so a leaf child is ~position.
+                const auto delta = [&](const int a, const int b) -> int {
+                    if (b < 0 || b >= n)
+                        return -1;
+                    if (msorted[size_t(a)] == msorted[size_t(b)])
+                        return 64 + int(std::countl_zero(uint32_t(a ^ b)));
+                    return int(std::countl_zero(msorted[size_t(a)] ^ msorted[size_t(b)]));
+                };
+                for (int i = 0; i < n - 1; ++i) {
+                    const int dir = [&] {
+                        const int d = delta(i, i + 1) - delta(i, i - 1);
+                        return d > 0 ? 1 : (d < 0 ? -1 : 0);
+                    }();
+                    const int delta_min = delta(i, i - dir);
+                    int lmax = 2;
+                    while (delta(i, i + lmax * dir) > delta_min)
+                        lmax <<= 1;
+                    int l = 0;
+                    for (int t = lmax >> 1; t >= 1; t >>= 1)
+                        if (delta(i, i + (l + t) * dir) > delta_min)
+                            l += t;
+                    const int j = i + l * dir;
+                    const int delta_node = delta(i, j);
+                    int prefix = 0;
+                    // Karras' split search. Once the step reaches one, it keeps probing single positions
+                    // until the split stops moving; without that last refinement the children's ranges
+                    // overlap and the tree stops being a tree. tf is bounded so it cannot overflow into
+                    // a division by zero.
+                    for (int tf = 2; tf > 0; tf <<= 1) {
+                        const int t = (l + tf - 1) / tf;
+                        if (t < 1)
+                            break;
+                        if (delta(i, i + (prefix + t) * dir) > delta_node)
+                            prefix += t;
+                        if (tf > l) {
+                            while (prefix + 1 <= l && delta(i, i + (prefix + 1) * dir) > delta_node)
+                                ++prefix;
+                            break;
+                        }
+                    }
+                    const int gamma = i + prefix * dir + std::min(dir, 0);
+                    const int left = std::min(i, j) == gamma ? ~gamma : gamma;
+                    const int right = std::max(i, j) == gamma + 1 ? ~(gamma + 1) : gamma + 1;
+                    internal[2 * size_t(i)] = left;
+                    internal[2 * size_t(i) + 1] = right;
+                }
+                // Node boxes, children first: a node's box is the union of its two children's, leaves
+                // contributing their own. The children of a radix node can sit on either side of it, so
+                // this is a post-order walk rather than a sweep over the indices.
+                std::vector<float> node_min(size_t(3) * size_t(nodes), 1e30f);
+                std::vector<float> node_max(size_t(3) * size_t(nodes), -1e30f);
+                std::vector<uint8_t> resolved(size_t(nodes), 0);
+                std::vector<int> pending{0};
+                while (!pending.empty() && nodes > 0) {
+                    const int node = pending.back();
+                    if (node < 0 || node >= nodes) {
+                        pending.pop_back();
+                        continue;
+                    }
+                    const int left = internal[2 * size_t(node)], right = internal[2 * size_t(node) + 1];
+                    const bool left_done = left < 0 || resolved[size_t(left)] != 0;
+                    const bool right_done = right < 0 || resolved[size_t(right)] != 0;
+                    if (!left_done || !right_done) {
+                        if (!left_done)
+                            pending.push_back(left);
+                        if (!right_done)
+                            pending.push_back(right);
+                        continue;
+                    }
+                    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+                    const auto take = [&](const int child) {
+                        const int leaf = ~child;
+                        const float* lo = child < 0 ? &leaf_min[3 * size_t(leaf)] : &node_min[3 * size_t(child)];
+                        const float* hi = child < 0 ? &leaf_max[3 * size_t(leaf)] : &node_max[3 * size_t(child)];
+                        for (int a = 0; a < 3; ++a) {
+                            mn[a] = std::min(mn[a], lo[a]);
+                            mx[a] = std::max(mx[a], hi[a]);
+                        }
+                    };
+                    take(left);
+                    take(right);
+                    for (int a = 0; a < 3; ++a) {
+                        node_min[3 * size_t(node) + a] = mn[a];
+                        node_max[3 * size_t(node) + a] = mx[a];
+                    }
+                    resolved[size_t(node)] = 1;
+                    pending.pop_back();
+                }
+                const auto upload = [&](auto& dst, const auto& src) {
+                    if (!src.empty())
+                        LFS_CUDA_CHECK(cudaMemcpyAsync(dst.data(), src.data(), src.size() * sizeof(src[0]),
+                                                       cudaMemcpyHostToDevice, stream));
+                };
+                upload(leaf_mean_d, leaf_mean);
+                upload(leaf_axes_d, leaf_axes);
+                upload(leaf_invs2_d, leaf_invs2);
+                upload(leaf_k2_d, leaf_k2);
+                upload(leaf_opac_d, leaf_opac);
+                upload(leaf_min_d, leaf_min);
+                upload(leaf_max_d, leaf_max);
+                upload(internal_d, internal);
+                upload(node_min_d, node_min);
+                upload(node_max_d, node_max);
+                static_scene.mean = leaf_mean_d.data();
+                static_scene.axes = leaf_axes_d.data();
+                static_scene.invs2 = leaf_invs2_d.data();
+                static_scene.k2 = leaf_k2_d.data();
+                static_scene.opac = leaf_opac_d.data();
+                static_scene.leaf_min = leaf_min_d.data();
+                static_scene.leaf_max = leaf_max_d.data();
+                static_scene.internal = internal_d.data();
+                static_scene.node_min = node_min_d.data();
+                static_scene.node_max = node_max_d.data();
+                LOG_INFO("Mesh: static density over {} Gaussians ({} tree nodes, {:.2f}s)", leaves, nodes,
+                         seconds_since(static_step));
+            }
+            g_mean.clear(); g_mean.shrink_to_fit();
+            g_axes.clear(); g_axes.shrink_to_fit();
+            g_invs2.clear(); g_invs2.shrink_to_fit();
+            g_k2.clear(); g_k2.shrink_to_fit();
+            g_opac.clear(); g_opac.shrink_to_fit();
+            g_solid.clear(); g_solid.shrink_to_fit();
+
+            // Occupancy at arbitrary points, shared by the cloud and the bisection that refines cut edges.
+            // Set by the cloud pass: samples that are solid only because cameras see past them, i.e.
+            // occluded interior. Leaving them out of the extraction keeps a surface from closing through
+            // space no camera saw.
+            std::vector<uint8_t> cloud_unknown;
+            const auto evaluate_occ = [&](const float* xyz, const int n, const bool report) -> std::vector<float> {
+                std::vector<float> out(size_t(n), 0.f);
+                if (n <= 0)
+                    return out;
+                DeviceArray<float> device_points(size_t(3) * size_t(n), stream);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(device_points.data(), xyz, size_t(3) * size_t(n) * sizeof(float),
+                                               cudaMemcpyHostToDevice, stream));
+                DeviceArray<float> carve_d(n, stream, true);
+                DeviceArray<float> weight_d(n, stream, true);
+                DeviceArray<float> vote_d(n, stream, true);
+                DeviceArray<float> solid_d(n, stream, true);
+                DeviceArray<float> closest_d(n, stream, true);
+                DeviceArray<int> count_d(n, stream, true);
+                for (size_t i = 0; i < views.size(); ++i) {
+                    if (report)
+                        core::reportProgress(stop, progress, geometry_share * (.1f + .5f * float(i) / float(views.size())),
+                                             stage("mesh.stage_sample", "Sampling views"));
+                    auto& camera = *views[i];
+                    camera.load_image_size(1, settings.max_width);
+                    const auto view = make_view(camera);
+                    const AdaptiveSampleParams params{.band_pixels = settings.adaptive_band_pixels,
+                                                      .clean = .2f,
+                                                      .deep_weight = .01f,
+                                                      .iso = iso,
+                                                      .max_range = settings.max_range,
+                                                      .weight_range = settings.full_weight_range};
+                    const auto moments = render_moments(camera, model, stream);
+                    adaptive_sample_view(device_points.data(), n, view, params, moments.m0.ptr<float>(),
+                                         moments.c0.ptr<float>(), moments.c1.ptr<float>(), carve_d.data(),
+                                         weight_d.data(), vote_d.data(), solid_d.data(), closest_d.data(),
+                                         count_d.data(), stream);
+                    LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh adaptive sample");
+                }
+                std::vector<float> carves(n), weights(n), votes(n), solids(n), statics(n);
+                std::vector<int> observed(n);
+                std::vector<float> closest(n);
+                // The field's view-independent half, once per queried point: its density does not change with
+                // the camera, so it is what keeps a plane flat where the cameras' depth is weak.
+                DeviceArray<float> static_d(n, stream);
+                adaptive_occ_static(static_scene, device_points.data(), n, static_d.data(), stream);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(carves.data(), carve_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(weights.data(), weight_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(votes.data(), vote_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(solids.data(), solid_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(statics.data(), static_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(observed.data(), count_d.data(), n * sizeof(int), cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaMemcpyAsync(closest.data(), closest_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh adaptive download");
+                // Occupancy in [0,1], low where the point is empty: a sharp camera carves alone, but never
+                // below what the weighted cameras vote, and a point no camera projected keeps only the
+                // density the Gaussians themselves give it. The two halves combine as transmittances, so
+                // either one can make a point solid and neither can carve the other's surface away.
+                size_t voted = 0;
+                double front_sum = 0., static_sum = 0.;
+                if (report)
+                    cloud_unknown.assign(size_t(n), 0);
+                for (int i = 0; i < n; ++i) {
+                    float front = 0.f;
+                    if (weights[i] > 0.f) {
+                        const float carved = carves[i] > 0.f ? std::min(iso * solids[i] / (2.f * carves[i]), 1.f) : 1.f;
+                        front = std::min(carved, votes[i] / weights[i]);
+                        ++voted;
+                    }
+                    const float combined = 1.f - (1.f - statics[i]) * (1.f - front);
+                    out[size_t(i)] = combined;
+                    // Solid and seen, but no camera places its surface within a band of it: occluded
+                    // interior. Leaving it unknown keeps the extraction from closing surfaces through it.
+                    // A thin pole is safe here: its surface is close in the views that see it, whatever
+                    // fraction of a pixel it covers.
+                    if (report && observed[i] > 0 && closest[i] <= 0.f && front >= iso)
+                        cloud_unknown[size_t(i)] = 1;
+                    front_sum += front;
+                    static_sum += statics[i];
+                }
+                if (report)
+                    LOG_INFO("Mesh: adaptive field voted {} of {} samples ({:.1f} views each); mean front {:.3f}, "
+                             "mean static {:.3f}",
+                             voted, n,
+                             double(std::accumulate(observed.begin(), observed.end(), 0LL)) / double(std::max<size_t>(voted, 1)),
+                             front_sum / double(std::max<size_t>(voted, 1)), static_sum / double(n));
+                return out;
+            };
+
+            step = Clock::now();
+            std::vector<float> occ(size_t(total), 0.f);
+            {
+                const auto cloud_occ = evaluate_occ(pts_f.data(), first_obs, true);
+                std::copy(cloud_occ.begin(), cloud_occ.end(), occ.begin());
+            }
+            mesh.seconds_fusion = seconds_since(step);
+
+            step = Clock::now();
+            mesh.band_voxels = size_t(tetrahedra);
+            mesh.blocks = size_t(tetrahedra);
+            // A tetrahedron bridging two surfaces apart cuts a triangle across the gap, and where it lands is
+            // decided by the field cancelling, not by either surface. A bridge crosses much more than the
+            // splat spacing at the two surfaces it joins, so a triangle is kept only while its edges stay
+            // within a few times the local spacing. The local spacing is the shortest Delaunay edge at the
+            // tetrahedron's corners, floored by the global one: dense surfaces cannot bridge to a neighbour,
+            // while a sparsely sampled one keeps the larger triangles it needs.
+            const float spacing = settings.voxel_size / kAutoVoxelDetail;
+            // A triangle is kept while its edges stay within a few times the local spacing: dense surfaces
+            // cannot bridge to a neighbour, while a sparsely sampled one keeps the larger triangles it needs.
+            constexpr float local_factor = 8.f;
+            constexpr float ceiling_factor = 20.f;
+            // Three steps narrow a cut edge's bracket to an eighth, which the linear interpolation then
+            // resolves; the default is the reference's cfg.bisection_iters.
+            constexpr int bisect_iterations = 3;
+            // Per-vertex local spacing, squared: the shortest incident Delaunay edge.
+            std::vector<float> local2(size_t(first_obs), std::numeric_limits<float>::infinity());
+            for (int64_t t = 0; t < tetrahedra; ++t) {
+                const uint32_t* c = corners + 4 * t;
+                for (int e = 0; e < 6; ++e) {
+                    const int a = int(c[meshing::kTetEdge[e][0]]), b = int(c[meshing::kTetEdge[e][1]]);
+                    if (a >= first_obs || b >= first_obs)
+                        continue;
+                    const float dx = pts_f[3 * size_t(a)] - pts_f[3 * size_t(b)];
+                    const float dy = pts_f[3 * size_t(a) + 1] - pts_f[3 * size_t(b) + 1];
+                    const float dz = pts_f[3 * size_t(a) + 2] - pts_f[3 * size_t(b) + 2];
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    local2[size_t(a)] = std::min(local2[size_t(a)], d2);
+                    local2[size_t(b)] = std::min(local2[size_t(b)], d2);
+                }
+            }
+            const auto local_spacing = [&](const int v) {
+                if (v >= first_obs)
+                    return spacing;
+                const float d2 = local2[size_t(v)];
+                return std::isfinite(d2) ? std::max(std::sqrt(d2), spacing) : spacing;
+            };
+
+            // Collect the unique cut edges once, so each edge's vertex can be refined by the field before
+            // the triangles are emitted.
+            meshing::EdgeTable edge_table(size_t(tetrahedra) / 4 + 1024);
+            std::vector<uint32_t> edge_a, edge_b;
+            // A tetrahedron whose solid side is only occluded interior carries a surface no camera supports,
+            // so it is skipped to leave the pocket open. A single solid corner that a camera saw within its
+            // band keeps the tetra, which is what keeps a thin pole's front surface from being eaten away.
+            const auto unknown_tetra = [&](const uint32_t* c) {
+                if (cloud_unknown.empty())
+                    return false;
+                bool solid = false, known_solid = false;
+                for (int j = 0; j < 4; ++j) {
+                    if (occ[size_t(c[j])] < iso)
+                        continue;
+                    solid = true;
+                    if (c[j] >= first_obs || !cloud_unknown[size_t(c[j])])
+                        known_solid = true;
+                }
+                return solid && !known_solid;
+            };
+            for (int64_t t = 0; t < tetrahedra; ++t) {
+                const uint32_t* c = corners + 4 * t;
+                if (unknown_tetra(c))
+                    continue;
+                int code = 0;
+                for (int j = 0; j < 4; ++j)
+                    if (occ[size_t(c[j])] < iso)
+                        code |= 1 << j;
+                if (code == 0 || code == 15)
+                    continue;
+                const auto& table = meshing::kMT[code];
+                for (int tri = 0; tri < table.ntri; ++tri)
+                    for (int e = 0; e < 3; ++e) {
+                        const int* pair = table.e[tri][e];
+                        const int va = int(c[pair[0]]), vb = int(c[pair[1]]);
+                        const int32_t id = int32_t(edge_a.size());
+                        if (edge_table.insert(meshing::edge_key(va, vb, int64_t(total)), id) < 0) {
+                            edge_a.push_back(uint32_t(va));
+                            edge_b.push_back(uint32_t(vb));
+                        }
+                    }
+            }
+            const size_t edge_count = edge_a.size();
+
+            // Bisection: the vertex of a cut edge belongs where the field crosses iso, which the linear
+            // guess only approximates on a curved field. Re-evaluating it a few times places the vertex
+            // there, which is what keeps a thin pole and a rim from rounding off.
+            std::vector<float> t_lo(edge_count, 0.f), t_hi(edge_count, 1.f), t_edge(edge_count, .5f);
+            std::vector<int8_t> side(edge_count, 1);
+            std::vector<float> bisect_pts(size_t(3) * edge_count);
+            for (size_t e = 0; e < edge_count; ++e) {
+                const int a = int(edge_a[e]), b = int(edge_b[e]);
+                const float oa = occ[size_t(a)], ob = occ[size_t(b)];
+                side[e] = oa < iso ? int8_t(-1) : int8_t(1);
+                const float delta = ob - oa;
+                t_edge[e] = delta != 0.f ? std::min(std::max((iso - oa) / delta, 0.f), 1.f) : .5f;
+            }
+            for (int it = 0; it < bisect_iterations && edge_count > 0; ++it) {
+                for (size_t e = 0; e < edge_count; ++e) {
+                    const int a = int(edge_a[e]), b = int(edge_b[e]);
+                    const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
+                    for (int c = 0; c < 3; ++c)
+                        bisect_pts[3 * e + c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
+                }
+                const auto mid_occ = evaluate_occ(bisect_pts.data(), int(edge_count), false);
+                for (size_t e = 0; e < edge_count; ++e) {
+                    const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
+                    if ((mid_occ[e] < iso ? int8_t(-1) : int8_t(1)) == side[e])
+                        t_lo[e] = t;
+                    else
+                        t_hi[e] = t;
+                }
+            }
+            for (size_t e = 0; e < edge_count; ++e)
+                t_edge[e] = .5f * (t_lo[e] + t_hi[e]);
+
+            std::vector<std::array<float, 3>> vertices(edge_count);
+            for (size_t e = 0; e < edge_count; ++e) {
+                const int a = int(edge_a[e]), b = int(edge_b[e]);
+                const float t = t_edge[e];
+                for (int c = 0; c < 3; ++c)
+                    vertices[e][c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
+            }
+            std::vector<std::array<int32_t, 3>> faces;
+            faces.reserve(edge_count * 2);
+            size_t capped = 0;
+            LOG_INFO("Mesh: adaptive {} cut edges, {} bisection steps, edges capped at {} x local spacing (floor {:.3g} m, ceiling {:.3g} m)",
+                     edge_count, bisect_iterations, local_factor, spacing, ceiling_factor * spacing);
+            for (int64_t t = 0; t < tetrahedra; ++t) {
+                const uint32_t* c = corners + 4 * t;
+                if (unknown_tetra(c))
+                    continue;
+                // The table indexes corners on the empty side of the surface; its bit set means empty.
+                int code = 0;
+                for (int j = 0; j < 4; ++j)
+                    if (occ[size_t(c[j])] < iso)
+                        code |= 1 << j;
+                if (code == 0 || code == 15)
+                    continue;
+                const auto& table = meshing::kMT[code];
+                // Delaunay tetrahedra have no consistent orientation, so each triangle is wound by the field:
+                // its normal points from the solid corners towards the free ones.
+                std::array<float, 3> solid{}, open{};
+                int solid_count = 0, open_count = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const bool outside = (code >> j) & 1;
+                    for (int a = 0; a < 3; ++a)
+                        (outside ? open[a] : solid[a]) += pts_f[3 * size_t(c[j]) + a];
+                    (outside ? open_count : solid_count) += 1;
+                }
+                std::array<float, 3> outward{};
+                for (int a = 0; a < 3; ++a)
+                    outward[a] = open[a] / float(open_count) - solid[a] / float(solid_count);
+                // The densest corner sets the scale: a tetrahedron that touches a dense surface may not reach
+                // far from it, which is what removes a bridge and the spike a lone splat leaves behind.
+                const float local_scale = std::min({local_spacing(int(c[0])), local_spacing(int(c[1])),
+                                                    local_spacing(int(c[2])), local_spacing(int(c[3]))});
+                const float cap2 = std::min(ceiling_factor * spacing, local_factor * local_scale);
+                const float cap2sq = cap2 * cap2;
+                for (int tri = 0; tri < table.ntri; ++tri) {
+                    std::array<int32_t, 3> f{};
+                    bool found = true;
+                    for (int e = 0; e < 3; ++e) {
+                        const int* pair = table.e[tri][e];
+                        const int va = int(c[pair[0]]), vb = int(c[pair[1]]);
+                        const int id = edge_table.find(meshing::edge_key(va, vb, int64_t(total)));
+                        if (id < 0) {
+                            found = false;
+                            break;
+                        }
+                        f[e] = int32_t(id);
+                    }
+                    if (!found)
+                        continue;
+                    const auto& p0 = vertices[f[0]];
+                    const auto& p1 = vertices[f[1]];
+                    const auto& p2 = vertices[f[2]];
+                    const float u[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+                    const float v[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+                    const float w[3] = {p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]};
+                    const float longest = std::max({u[0] * u[0] + u[1] * u[1] + u[2] * u[2],
+                                                    v[0] * v[0] + v[1] * v[1] + v[2] * v[2],
+                                                    w[0] * w[0] + w[1] * w[1] + w[2] * w[2]});
+                    if (longest > cap2sq) {
+                        ++capped;
+                        continue;
+                    }
+                    const float n[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+                    if (n[0] * outward[0] + n[1] * outward[1] + n[2] * outward[2] < 0.f)
+                        std::swap(f[1], f[2]);
+                    faces.push_back(f);
+                }
+            }
+            mesh.vertices = std::move(vertices);
+            mesh.faces = std::move(faces);
+            mesh.seconds_extract = seconds_since(step);
+            LOG_INFO("Mesh: adaptive surface {} vertices, {} faces ({} dropped by the edge cap) in {:.2f}s",
+                     mesh.vertices.size(), mesh.faces.size(), capped, mesh.seconds_extract);
+        }
+
         void extract_surface(SplatMesh& mesh, core::SplatData& model, const std::span<core::Camera* const> views, const core::SplatMeshSettings& settings, cudaStream_t stream,
                              const std::stop_token stop, const core::ProgressCallback& progress, const PPISP* appearance, const float geometry_share,
                              const std::filesystem::path& scratch_dir) {
             const auto stage = [](const std::string_view key, const char* diagnostic) { return std::string(core::collisionStage(key, diagnostic)); };
+            double seconds_touch = 0.;
+            // The stages after the surface is built time themselves from here, whichever path built it.
+            auto step = Clock::now();
+            const bool adaptive = settings.surface_method == core::SurfaceMethod::Adaptive;
+            if (adaptive) {
+                adaptive_fill_surface(mesh, model, views, settings, stream, stop, progress, geometry_share);
+            } else {
             // Widen the band to the local depth spacing where neighbouring pixels disagree, which is
             // the one lever that reaches voxels no view ever touched. Defaults come from the settings;
             // LFS_MESH_TRUNC_GRAD / LFS_MESH_TRUNC_CAP can still override them from the environment.
@@ -3536,12 +4504,11 @@ namespace lfs::training {
                 else
                     LOG_INFO("Mesh: keeping the depth maps in RAM");
             }
-            auto step = Clock::now();
+            step = Clock::now();
             DeviceArray<uint64_t> block_keys;
             Tensor rays;
             size_t block_count = 0;
             size_t touch_batches = 0, split_touch_views = 0;
-            double seconds_touch = 0.;
             for (size_t i = 0; i < views.size(); ++i) {
                 core::reportProgress(stop, progress, geometry_share * .5f * float(i) / views.size(), stage("mesh.stage_render", "Rendering depth"));
                 if (i > 0 && (i % 50 == 0 || i + 1 == views.size()))
@@ -3713,6 +4680,9 @@ namespace lfs::training {
                      mesh.faces.size());
             if (mesh.faces.empty())
                 throw collisionError("mesh.empty", "No surface survived; lower the view count or use a larger voxel size");
+            }
+            if (mesh.faces.empty())
+                throw collisionError("mesh.empty", "No surface survived; the adaptive sampler saw no surface");
             // Every topology pass waits until simplification has spent the face budget. The raw surface
             // nets mesh is an order of magnitude denser, and deleting its faces first leaves rims the
             // simplifier has to keep at full resolution, which is what shows up as clusters of sub-voxel
@@ -3830,11 +4800,31 @@ namespace lfs::training {
                     settings.isolated_component_neighbor_radius * settings.voxel_size);
                 mesh.faces_removed_spurious += isolated_dropped;
             }
+            // A final hole fill after the last cleanup passes: the non-manifold clean and the isolated
+            // component drop can leave small rims, and closing them here keeps the exported surface whole.
+            mesh.holes_filled += fill_small_mesh_holes(mesh, settings.fill_hole_perimeter, settings.ear_cut_holes,
+                                                       kFillMaxEdgeVoxels * settings.voxel_size);
             LOG_INFO("Mesh: cleanup in {:.2f}s, {} holes filled ({}), second topology {} faces dropped, {} non-manifold faces dropped{}",
                      seconds_since(sub), mesh.holes_filled,
                      settings.ear_cut_holes > 0 ? std::format("ear cut under {} edges, fan for the rest", settings.ear_cut_holes) : "fan",
                      second_topology, post_clean,
                      isolated_dropped > 0 ? std::format(", {} from small isolated components", isolated_dropped) : std::string{});
+            // The sparse Delaunay triangles jitter the surface by a few centimetres; the reference removes that
+            // after cleanup with valence flips and a tangential relaxation, which keep the surface in place.
+            if (adaptive) {
+                constexpr int quality_iters = 3;
+                const auto quality = Clock::now();
+                const size_t moved = improve_splat_mesh_quality(mesh, quality_iters, kSimplifyThreads);
+                LOG_INFO("Mesh: quality pass moved {} vertices in {:.2f}s ({} iterations)", moved,
+                         seconds_since(quality), quality_iters);
+                // A 2-ring position average on top takes out the millimetre height noise the sparse
+                // Delaunay triangles leave on an otherwise flat floor.
+                constexpr int smooth_iters = 1;
+                const auto smooth = Clock::now();
+                const size_t smoothed = smooth_splat_mesh_positions(mesh, smooth_iters, kSimplifyThreads);
+                LOG_INFO("Mesh: 2-ring Taubin smoothing moved {} vertices in {:.2f}s ({} iterations)", smoothed,
+                         seconds_since(smooth), smooth_iters);
+            }
             // The passes above delete faces the simplifier had counted, so the area it measured is stale.
             // The RAM preflight reads it; recomputing here keeps that estimate on the surface that is left.
             sub = Clock::now();

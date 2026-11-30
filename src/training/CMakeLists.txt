@@ -27,6 +27,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/bilateral_grid_tv.cu
     kernels/ppisp.cu
     kernels/pruning_kernels.cu
+    kernels/adaptive_sample.cu
     kernels/mcmc_kernels.cu
     kernels/mrnf_kernels.cu
     kernels/mrnf_growth_kernels.cu
@@ -137,6 +138,7 @@ set(TRAINING_NEW_SOURCES
         training_snapshot_service.cpp
         progress.cpp
         splat_mesh.cpp
+        delaunay/Delaunay3D.cpp
         splat_mesh_texture.cpp
         splat_mesh_tiles.cpp
         splat_mesh_osgb.cpp

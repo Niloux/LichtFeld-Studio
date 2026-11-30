@@ -111,6 +111,10 @@ namespace lfs::training {
     size_t remove_spurious_components(SplatMesh& mesh, float edge_factor, float component_factor);
     // Area-weighted vertex normals and the mesh area.
     void compute_splat_mesh_normals(SplatMesh& mesh);
+    // Removes the jitter a sparse point cloud leaves in the triangles: valence-improving edge flips,
+    // then a tangential (Botsch-Kobbelt) 1-ring relaxation, both only where the surface is nearly flat.
+    // Returns how many vertices it moved.
+    size_t improve_splat_mesh_quality(SplatMesh& mesh, int iters, int thread_limit);
     // Reduces faces while the surface stays within about max_error scene units, moving the kept
     // vertices to fit and blending their colors. Larger color_weight keeps more faces where the
     // color changes; it is not a distance, and 0 ignores color and leaves kept vertices with their

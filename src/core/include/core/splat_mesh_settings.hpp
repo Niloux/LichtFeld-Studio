@@ -15,6 +15,14 @@ namespace lfs::core {
         PlyAndGlb = 2,
     };
 
+    // How the surface is extracted. Uniform fuses the views into a sparse voxel grid and runs surface nets, costing
+    // what the scene volume costs. Adaptive tetrahedralizes the splat centres and samples the views at those points,
+    // so its cost follows the gaussians and its density follows their spacing.
+    enum class SurfaceMethod {
+        Uniform = 0,
+        Adaptive = 1,
+    };
+
     // Distances are in scene units. The defaults are tuned on metric indoor scans.
     struct SplatMeshSettings {
         float voxel_size = .0f; // 0 derives the voxel as 0.6x the model's median splat spacing
@@ -28,7 +36,7 @@ namespace lfs::core {
         int view_stride = 1;           // fuse every Nth view
         int color_stride = 2;          // vertex colors from every Nth fused view; a texture uses every photo
         int min_views = 2;             // views a voxel needs to count as observed
-        // Closes holes whose rim is shorter than this, in scene units. 0 derives it as 20x the
+        // Closes holes whose rim is shorter than this, in scene units. 0 derives it as 50x the
         // voxel, so the threshold follows the scene's detail instead of one hand-tuned number.
         float fill_hole_perimeter = .0f;
         // OpenMVS's adaptive outlier pass, split in two. The first drops faces with any edge longer
@@ -97,6 +105,10 @@ namespace lfs::core {
         MeshFileFormat file_format = MeshFileFormat::Ply;
         bool invert_mask = false;
         float mask_threshold = .5f;
+        // Adaptive only: the truncation is this many pixel footprints at the sampled depth, so it narrows near the
+        // cameras and widens away from them instead of staying one world length for every distance.
+        float adaptive_band_pixels = 4.f;
+        SurfaceMethod surface_method = SurfaceMethod::Adaptive;
 
         // A band of under four voxels opens holes on surfaces seen at grazing angles.
         [[nodiscard]] float band() const { return truncation > 0.f ? truncation : std::max(.06f, 4.f * voxel_size); }

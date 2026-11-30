@@ -482,6 +482,8 @@ namespace lfs::training {
                 channels = 4;
             } else if (render_mode == GsplatRenderMode::RGB_D_N) {
                 channels = 8;
+            } else if (render_mode == GsplatRenderMode::BAND) {
+                channels = 6;
             }
 
             // Median depth needs the splat depth channel and the whole image.
@@ -748,6 +750,9 @@ namespace lfs::training {
             case GsplatRenderMode::RGB_D:
                 render_output.image = cached_image_chw.slice(0, 0, 3);
                 render_output.depth = cached_image_chw.slice(0, 3, 4);
+                break;
+            case GsplatRenderMode::BAND:
+                render_output.image = cached_image_chw.slice(0, 0, 3);
                 break;
             case GsplatRenderMode::RGB_ED: {
                 render_output.image = cached_image_chw.slice(0, 0, 3);

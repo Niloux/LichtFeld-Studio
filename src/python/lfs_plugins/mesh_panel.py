@@ -82,8 +82,9 @@ class MeshPanel(Panel):
                            texture_size=4096, texture_sharpen=.5, lod_levels=4,
                            local_seam_leveling=False, own_pixel_sampling=True, cross_view_color=True,
                            seam_thinning=True, reproject_vertex_colors=True,
-                           output_format=PLY, use_file=False, file="", error="")
+                           output_format=PLY, use_file=False, file="", error="", surface_method=1)
         self.state = {}
+        self.rows = {}
         self.close_when_done = False
         self.scrubs = ScrubFieldController(
             SPECS, self.values.__getitem__, self.set_value,
@@ -92,7 +93,21 @@ class MeshPanel(Panel):
 
     def set_value(self, prop, value):
         self.values[prop] = value
+        if prop == "surface_method":
+            self._apply_visibility()
         invalidate_panel(self.handle, "*")
+
+    # Uniform fuses into a voxel grid, so the grid and band knobs do nothing when the surface comes from the
+    # splats themselves. Range and weighting still apply: the adaptive sampler skips views past the range and
+    # weights the rest by distance.
+    UNIFORM_ONLY = ("voxel_size", "view_stride", "min_views", "trunc_gradient", "trunc_cap")
+
+    def _apply_visibility(self):
+        adaptive = int(self.values["surface_method"]) == 1
+        for key in self.UNIFORM_ONLY:
+            row = self.rows.get(key)
+            if row is not None:
+                row.set_attribute("style", "display: none;" if adaptive else "")
 
     def textured(self):
         return bool(self.values["bake_texture"])
@@ -160,7 +175,8 @@ class MeshPanel(Panel):
                              cross_view_color=bool(self.values["cross_view_color"]),
                              simplify_seam_thinning=bool(self.values["seam_thinning"]),
                              reproject_vertex_colors=bool(self.values["reproject_vertex_colors"]),
-                             bake_texture=bool(self.values["bake_texture"]))
+                             bake_texture=bool(self.values["bake_texture"]),
+                             surface_method=int(self.values["surface_method"]))
             self.close_when_done = True
         except (RuntimeError, TypeError, ValueError) as exc:
             key = getattr(exc, "message_key", "")
@@ -211,6 +227,8 @@ class MeshPanel(Panel):
                    lambda value: self.set_value("reproject_vertex_colors", bool(value)))
         model.bind("mesh_output_format", lambda: str(self.values["output_format"]),
                    lambda value: self.set_value("output_format", int(value or 0)))
+        model.bind("mesh_surface_method", lambda: str(self.values["surface_method"]),
+                   lambda value: self.set_value("surface_method", int(value or 0)))
         model.bind_event("mesh_choose_file", self.choose_file)
         model.bind_event("mesh_generate", self.generate)
         model.bind_event("mesh_cancel", self.cancel)
@@ -219,6 +237,7 @@ class MeshPanel(Panel):
     def on_mount(self, doc):
         super().on_mount(doc)
         self.update()
+        self.rows = {}
         for key, spec in SPECS.items():
             container = doc.get_element_by_id(CONTAINERS.get(key, "mesh-fields"))
             if container is None:
@@ -228,6 +247,8 @@ class MeshPanel(Panel):
             row.query_selector(".setting-row__label-col").set_attribute("data-lfs-i18n", LABELS[key])
             row.query_selector("input").set_attribute("data-value", key)
             row.set_attribute("data-tooltip", "tooltip.mesh." + key)
+            self.rows[key] = row
+        self._apply_visibility()
         self.scrubs.mount(doc)
         self.binding = PanelStateBinding(self.handle).watch(
             RuntimeState.scene_generation, RuntimeState.selection_generation,
