@@ -761,6 +761,7 @@
     "options.bg.modulation": "Modulatie",
     "options.bg.image": "Afbeelding",
     "options.bg.random": "Willekeurig",
+    "options.bg.sky_sh": "Geleerde hemel (SH)",
     "button.clear": "Wissen",
     "button.switch_edit_mode": "Bewerkingsmodus",
     "tooltip": {
@@ -823,7 +824,8 @@
           "color": "Gebruikt de geselecteerde vaste achtergrondkleur. Het beste bij een bekende, consistente achtergrond of voorspelbare training.",
           "modulation": "Varieert een solide RGB-achtergrond met sinusvormige kleuren. Gebruik wanneer lege/transparante gebieden niet op een vaste kleur mogen vastlopen, maar volledige ruis te agressief is.",
           "image": "Gebruikt de geselecteerde achtergrondafbeelding. Het beste wanneer training moet aansluiten op een bekende background plate.",
-          "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten."
+          "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten.",
+          "sky_sh": "Leert een laagordelijke hemel B(dir) met sferische harmonischen uit hemelband-pixels en componeert C = rgb + (1 - alpha) * B. Hemelkleuren trainen alleen B; voorgrondpixels behouden de gemaskeerde loss."
         },
         "resize_factor": {
           "1": "Trainen op originele afbeeldingsresolutie",

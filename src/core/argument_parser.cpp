@@ -71,7 +71,9 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
-                                   "; values: solidcolor, modulation, image, random", "solid_color", "solidcolor"},
+                                   "; values: solidcolor, modulation, image, random, sky_sh", "solid_color", "solidcolor"},
+            OptimizationCliBinding{"--sky-sh-lr", "sky_sh_lr", Float},
+            OptimizationCliBinding{"--sky-sh-rgb-gain", "sky_sh_rgb_gain", Bool},
             OptimizationCliBinding{"--random", "random", Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", Float},
@@ -369,6 +371,8 @@ namespace {
             return BackgroundMode::Image;
         if (mode == "random")
             return BackgroundMode::Random;
+        if (mode == "sky_sh" || mode == "sky-sh")
+            return BackgroundMode::SkySH;
         return std::nullopt;
     }
 
@@ -1576,7 +1580,7 @@ namespace {
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, or random");
+                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or sky_sh");
                 }
             }
 

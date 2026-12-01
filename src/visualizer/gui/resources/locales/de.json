@@ -761,6 +761,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Bild",
     "options.bg.random": "Zufällig",
+    "options.bg.sky_sh": "Gelernten Himmel (SH)",
     "button.clear": "Löschen",
     "button.switch_edit_mode": "Bearbeitungsmodus",
     "tooltip": {
@@ -823,7 +824,8 @@
           "color": "Verwendet die ausgewählte feste Hintergrundfarbe. Am besten bei bekanntem, konsistentem Hintergrund oder für vorhersagbares Training.",
           "modulation": "Variiert einen soliden RGB-Hintergrund sinusförmig über Trainingsschritte. Nutze es, wenn leere oder transparente Bereiche nicht auf eine feste Farbe einrasten sollen, volles Rauschen aber zu stark wäre.",
           "image": "Verwendet das ausgewählte Hintergrundbild. Am besten, wenn Training zu einer bekannten Hintergrundplatte passen soll.",
-          "random": "Erzeugt je Schritt pixelweises RGB-Rauschen als Hintergrund. Nutze es, um stark zu verhindern, dass transparente Bereiche auf einen festen Hintergrund passen."
+          "random": "Erzeugt je Schritt pixelweises RGB-Rauschen als Hintergrund. Nutze es, um stark zu verhindern, dass transparente Bereiche auf einen festen Hintergrund passen.",
+          "sky_sh": "Lernt einen niederfrequenten Himmelsverlauf B(dir) aus Himmelsband-Pixeln und komponiert C = rgb + (1 - alpha) * B. Himmelsfarben trainieren nur B; Vordergrundpixel behalten den maskierten Loss."
         },
         "resize_factor": {
           "1": "Mit Originalbildauflösung trainieren",

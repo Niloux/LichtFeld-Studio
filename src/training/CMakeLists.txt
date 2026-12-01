@@ -43,6 +43,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/photometric_robust_weight.cu
     kernels/image_kernels.cu
     kernels/mask_preprocess.cu
+    kernels/sky_sh.cu
     kernels/calibration_correction.cu
     kernels/camera_pose.cu
 )

@@ -84,6 +84,7 @@
 #include "training/kernels/normal_consistency_loss.hpp"
 #include "training/kernels/normal_loss.hpp"
 #include "training/kernels/roi_weight_map.hpp"
+#include "training/kernels/sky_sh.hpp"
 #include "training/training_setup.hpp"
 #include "training_cropbox_mask.hpp"
 
@@ -1186,6 +1187,8 @@ namespace lfs::training {
         // optimizer, evaluator, and source background image for resume.
         bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
+        sky_bg_buffer_ = {};
+        sky_ray_buffer_ = {};
         clearBackgroundImageCache();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
@@ -1322,6 +1325,7 @@ namespace lfs::training {
         popspa_dataset_validated_ = false;
         popspa_completed_iteration_.store(-1);
         evaluator_.reset();
+        reset_sky_sh_state();
 
         // Clear datasets (will be recreated)
         train_dataset_.reset();
@@ -7105,6 +7109,378 @@ namespace lfs::training {
         return random_bg_buffer_;
     }
 
+    namespace {
+        constexpr float kSkyShC0 = 0.28209479177387814f;
+
+        lfs::core::Tensor sky_sh_upload_floats(const float* data, size_t count) {
+            auto host = lfs::core::Tensor::empty({count}, lfs::core::Device::CPU,
+                                                 lfs::core::DataType::Float32);
+            std::copy(data, data + count, host.ptr<float>());
+            return host.to(lfs::core::Device::CUDA);
+        }
+
+        lfs::core::Tensor sky_sh_upload_distortion(const lfs::core::Tensor& src, size_t fixed_size) {
+            if (!src.is_valid() || src.is_empty() || src.numel() == 0) {
+                return {};
+            }
+            std::vector<float> padded(fixed_size, 0.0f);
+            const lfs::core::Tensor host = src.device() == lfs::core::Device::CPU
+                                               ? src.contiguous()
+                                               : src.cpu().contiguous();
+            const size_t copy_n = std::min<size_t>(host.numel(), fixed_size);
+            std::copy(host.ptr<float>(), host.ptr<float>() + copy_n, padded.begin());
+            return sky_sh_upload_floats(padded.data(), padded.size());
+        }
+    } // namespace
+
+    void Trainer::reset_sky_sh_state() {
+        sky_camera_cache_.clear();
+        sky_camera_index_.clear();
+        sky_sh_coeffs_ = {};
+        sky_sh_m_ = {};
+        sky_sh_v_ = {};
+        sky_gain_ = {};
+        sky_gain_m_ = {};
+        sky_gain_v_ = {};
+        sky_grad_coeffs_ = {};
+        sky_grad_gain_ = {};
+        sky_loss_scalar_ = {};
+        sky_loss_count_ = {};
+        sky_bg_buffer_ = {};
+        sky_ray_buffer_ = {};
+        sky_sh_initialized_ = false;
+        sky_sh_step_ = 0;
+        sky_gain_cameras_ = 0;
+    }
+
+    void Trainer::initialize_sky_sh_from_dataset() {
+        if (sky_sh_initialized_) {
+            return;
+        }
+        std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+        if (train_dataset_) {
+            cameras = train_dataset_->get_cameras();
+        } else {
+            LOG_WARN("SkySH background enabled but no training dataset is available; using a neutral grey sky");
+        }
+        sky_camera_index_.clear();
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            if (cameras[i]) {
+                sky_camera_index_[cameras[i]->uid()] = i;
+            }
+        }
+        sky_gain_cameras_ = static_cast<int>(cameras.size());
+
+        // Initial colour: mean of high-confidence sky pixels over a spread of masked frames.
+        lfs::core::Tensor stats = lfs::core::Tensor::zeros({4}, lfs::core::Device::CUDA);
+        double sum_rgb[3] = {0.0, 0.0, 0.0};
+        double sky_pixels = 0.0;
+        const size_t stride = std::max<size_t>(1, cameras.size() / 8);
+        int sampled_masks = 0;
+        for (size_t i = 0; i < cameras.size() && sampled_masks < 8; i += stride) {
+            const auto& cam = cameras[i];
+            if (!cam || !cam->has_image() || !cam->has_mask()) {
+                continue;
+            }
+            try {
+                auto image = cam->load_and_get_image(params_.dataset.resize_factor,
+                                                    params_.dataset.max_width, false, false);
+                auto mask = cam->load_and_get_mask(params_.dataset.resize_factor,
+                                                   params_.dataset.max_width,
+                                                   params_.optimization.invert_masks,
+                                                   params_.optimization.mask_threshold,
+                                                   false);
+                if (!image.is_valid() || !mask.is_valid() || image.ndim() != 3 || mask.ndim() < 2) {
+                    continue;
+                }
+                const int height = static_cast<int>(image.shape()[1]);
+                const int width = static_cast<int>(image.shape()[2]);
+                const auto mask_shape = mask.shape();
+                if (static_cast<int>(mask_shape[mask.ndim() - 2]) != height ||
+                    static_cast<int>(mask_shape[mask.ndim() - 1]) != width) {
+                    continue;
+                }
+                auto image_cuda = image.device() == lfs::core::Device::CUDA ? image : image.to(lfs::core::Device::CUDA);
+                auto mask_cuda = mask.device() == lfs::core::Device::CUDA ? mask : mask.to(lfs::core::Device::CUDA);
+                if (image_cuda.dtype() != lfs::core::DataType::Float32) {
+                    image_cuda = image_cuda.to(lfs::core::DataType::Float32);
+                }
+                if (mask_cuda.dtype() != lfs::core::DataType::Float32) {
+                    mask_cuda = mask_cuda.to(lfs::core::DataType::Float32);
+                }
+                if (!image_cuda.is_contiguous()) {
+                    image_cuda = image_cuda.contiguous();
+                }
+                if (!mask_cuda.is_contiguous()) {
+                    mask_cuda = mask_cuda.contiguous();
+                }
+                stats.zero_();
+                kernels::launch_sky_sh_init_stats(image_cuda.ptr<float>(),
+                                                  mask_cuda.ptr<float>(),
+                                                  width, height,
+                                                  stats.ptr<float>(),
+                                                  stats.ptr<float>() + 3,
+                                                  stats.stream());
+                const auto host = stats.cpu();
+                const float* host_data = host.ptr<float>();
+                sky_pixels += static_cast<double>(host_data[3]);
+                for (int c = 0; c < 3; ++c) {
+                    sum_rgb[c] += static_cast<double>(host_data[c]);
+                }
+                ++sampled_masks;
+            } catch (const std::exception& e) {
+                LOG_DEBUG("SkySH init skipped camera {}: {}", cam->image_name(), e.what());
+            }
+        }
+
+        float init_color[3] = {0.5f, 0.5f, 0.5f};
+        if (sky_pixels > 0.0) {
+            for (int c = 0; c < 3; ++c) {
+                init_color[c] = static_cast<float>(sum_rgb[c] / sky_pixels);
+            }
+            LOG_INFO("SkySH initialised from {} masked frame(s): mean sky RGB = ({:.3f}, {:.3f}, {:.3f})",
+                     sampled_masks, init_color[0], init_color[1], init_color[2]);
+        } else {
+            LOG_WARN("SkySH found no high-confidence sky pixels; falling back to neutral grey (0.5, 0.5, 0.5)");
+        }
+
+        std::array<float, 3 * kernels::kSkyShCoeffs> coeffs{};
+        for (int c = 0; c < 3; ++c) {
+            // A constant colour is purely the l = 0 term.
+            coeffs[c * kernels::kSkyShCoeffs] = init_color[c] / kSkyShC0;
+        }
+        sky_sh_coeffs_ = sky_sh_upload_floats(coeffs.data(), coeffs.size());
+        sky_sh_m_ = lfs::core::Tensor::zeros(
+            {static_cast<size_t>(coeffs.size())}, lfs::core::Device::CUDA);
+        sky_sh_v_ = lfs::core::Tensor::zeros(
+            {static_cast<size_t>(coeffs.size())}, lfs::core::Device::CUDA);
+        sky_grad_coeffs_ = lfs::core::Tensor::zeros(
+            {static_cast<size_t>(coeffs.size())}, lfs::core::Device::CUDA);
+        sky_loss_scalar_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+        sky_loss_count_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
+
+        if (params_.optimization.sky_sh_rgb_gain && sky_gain_cameras_ > 0) {
+            std::vector<float> ones(static_cast<size_t>(sky_gain_cameras_) * 3, 1.0f);
+            sky_gain_ = sky_sh_upload_floats(ones.data(), ones.size());
+            sky_gain_m_ = lfs::core::Tensor::zeros(
+                {static_cast<size_t>(ones.size())}, lfs::core::Device::CUDA);
+            sky_gain_v_ = lfs::core::Tensor::zeros(
+                {static_cast<size_t>(ones.size())}, lfs::core::Device::CUDA);
+            sky_grad_gain_ = lfs::core::Tensor::zeros(
+                {static_cast<size_t>(ones.size())}, lfs::core::Device::CUDA);
+        }
+
+        sky_sh_step_ = 0;
+        sky_sh_initialized_ = true;
+    }
+
+    void Trainer::ensure_sky_sh_initialized() {
+        if (!sky_sh_initialized_) {
+            initialize_sky_sh_from_dataset();
+        }
+    }
+
+    lfs::core::Tensor Trainer::get_sky_background_for_camera(const lfs::core::Camera& cam) {
+        ensure_sky_sh_initialized();
+        if (!sky_sh_initialized_) {
+            return {};
+        }
+        const int width = cam.image_width();
+        const int height = cam.image_height();
+        if (width <= 0 || height <= 0) {
+            return {};
+        }
+
+        const lfs::core::TensorShape bg_shape{
+            3, static_cast<size_t>(height), static_cast<size_t>(width)};
+        if (!sky_bg_buffer_.is_valid() || sky_bg_buffer_.shape() != bg_shape) {
+            sky_bg_buffer_ = lfs::core::Tensor::empty(bg_shape, lfs::core::Device::CUDA,
+                                                       lfs::core::DataType::Float32);
+        }
+        const lfs::core::TensorShape ray_shape{
+            static_cast<size_t>(height), static_cast<size_t>(width), 3};
+        if (!sky_ray_buffer_.is_valid() || sky_ray_buffer_.shape() != ray_shape) {
+            sky_ray_buffer_ = lfs::core::Tensor::empty(ray_shape, lfs::core::Device::CUDA,
+                                                        lfs::core::DataType::Float32);
+        }
+
+        // Camera-space rays, including the lens model. Cached per camera: intrinsics and
+        // distortion stay fixed for the whole run.
+        auto cache_it = sky_camera_cache_.find(cam.uid());
+        if (cache_it == sky_camera_cache_.end()) {
+            SkyShCameraCache cache;
+            const auto [fx, fy, cx, cy] = cam.get_intrinsics();
+            const std::array<float, 9> K_host = {fx, 0.0f, cx, 0.0f, fy, cy, 0.0f, 0.0f, 1.0f};
+            cache.K = sky_sh_upload_floats(K_host.data(), K_host.size());
+            if (cam.is_undistort_prepared()) {
+                cache.model = lfs::core::CameraModelType::PINHOLE;
+            } else {
+                cache.model = cam.camera_model_type();
+                switch (cache.model) {
+                case lfs::core::CameraModelType::THIN_PRISM_FISHEYE:
+                    cache.radial = sky_sh_upload_distortion(cam.radial_distortion(), 4);
+                    cache.thin_prism = sky_sh_upload_distortion(cam.tangential_distortion(), 4);
+                    break;
+                case lfs::core::CameraModelType::FISHEYE:
+                    cache.radial = sky_sh_upload_distortion(cam.radial_distortion(), 4);
+                    break;
+                case lfs::core::CameraModelType::PINHOLE:
+                    cache.radial = sky_sh_upload_distortion(cam.radial_distortion(), 6);
+                    cache.tangential = sky_sh_upload_distortion(cam.tangential_distortion(), 2);
+                    break;
+                default:
+                    break;
+                }
+            }
+            cache_it = sky_camera_cache_.emplace(cam.uid(), std::move(cache)).first;
+        }
+
+        const SkyShCameraCache& cache = cache_it->second;
+        const float* radial_ptr = cache.radial.is_valid() ? cache.radial.ptr<float>() : nullptr;
+        const float* tangential_ptr = cache.tangential.is_valid() ? cache.tangential.ptr<float>() : nullptr;
+        const float* thin_prism_ptr = cache.thin_prism.is_valid() ? cache.thin_prism.ptr<float>() : nullptr;
+        gsplat_lfs::geometry_camera_rays(sky_ray_buffer_.ptr<float>(),
+                                         static_cast<uint32_t>(width),
+                                         static_cast<uint32_t>(height),
+                                         cache.K.ptr<float>(),
+                                         static_cast<::CameraModelType>(static_cast<int>(cache.model)),
+                                         radial_ptr, tangential_ptr, thin_prism_ptr,
+                                         sky_bg_buffer_.stream());
+
+        const float* gain_ptr = nullptr;
+        if (params_.optimization.sky_sh_rgb_gain && sky_gain_.is_valid() && sky_gain_cameras_ > 0) {
+            auto index_it = sky_camera_index_.find(cam.uid());
+            const size_t index = index_it != sky_camera_index_.end() ? index_it->second : 0;
+            if (index < static_cast<size_t>(sky_gain_cameras_)) {
+                gain_ptr = sky_gain_.ptr<float>() + index * 3;
+            }
+        }
+
+        kernels::launch_sky_sh_background(sky_sh_coeffs_.ptr<float>(),
+                                          sky_ray_buffer_.ptr<float>(),
+                                          cam.world_view_transform_ptr(),
+                                          gain_ptr,
+                                          width, height,
+                                          sky_bg_buffer_.ptr<float>(),
+                                          sky_bg_buffer_.stream());
+        return sky_bg_buffer_;
+    }
+
+    lfs::core::Tensor Trainer::compute_sky_sh_loss(
+        const lfs::core::Camera& cam,
+        const lfs::core::Tensor& image,
+        const lfs::core::Tensor& gt,
+        const lfs::core::Tensor& mask,
+        const lfs::core::Tensor& alpha,
+        const lfs::core::Tensor& background,
+        const lfs::core::param::OptimizationParameters& params) {
+        if (params.bg_mode != lfs::core::param::BackgroundMode::SkySH || !sky_sh_initialized_) {
+            return {};
+        }
+        if (!image.is_valid() || image.is_empty() || !gt.is_valid() || !mask.is_valid() ||
+            mask.is_empty() || !alpha.is_valid() || !background.is_valid() ||
+            !sky_ray_buffer_.is_valid()) {
+            return {};
+        }
+
+        auto squeeze_leading = [](const lfs::core::Tensor& tensor) {
+            return (tensor.ndim() == 3 && tensor.shape()[0] == 1) ? tensor.squeeze(0) : tensor;
+        };
+        auto alpha_tile = squeeze_leading(alpha);
+        auto mask_tile = squeeze_leading(mask);
+        if (image.ndim() != 3 || gt.ndim() != 3 || alpha_tile.ndim() != 2 || mask_tile.ndim() != 2) {
+            return {};
+        }
+        const int height = static_cast<int>(image.shape()[1]);
+        const int width = static_cast<int>(image.shape()[2]);
+        if (static_cast<int>(gt.shape()[1]) != height || static_cast<int>(gt.shape()[2]) != width ||
+            static_cast<int>(background.shape()[1]) != height ||
+            static_cast<int>(background.shape()[2]) != width ||
+            static_cast<int>(mask_tile.shape()[0]) != height ||
+            static_cast<int>(mask_tile.shape()[1]) != width ||
+            static_cast<int>(alpha_tile.shape()[0]) != height ||
+            static_cast<int>(alpha_tile.shape()[1]) != width) {
+            return {};
+        }
+        if (image.dtype() != lfs::core::DataType::Float32 ||
+            gt.dtype() != lfs::core::DataType::Float32 ||
+            mask_tile.dtype() != lfs::core::DataType::Float32 ||
+            alpha_tile.dtype() != lfs::core::DataType::Float32 ||
+            background.dtype() != lfs::core::DataType::Float32) {
+            return {};
+        }
+
+        // Per-frame RGB gain: only the row belonging to this camera is optimised and zeroed.
+        // Allocate lazily so the option can be toggled on after the model was initialised.
+        if (params.sky_sh_rgb_gain && !sky_gain_.is_valid() && sky_gain_cameras_ > 0) {
+            std::vector<float> ones(static_cast<size_t>(sky_gain_cameras_) * 3, 1.0f);
+            sky_gain_ = sky_sh_upload_floats(ones.data(), ones.size());
+            sky_gain_m_ = lfs::core::Tensor::zeros(
+                {static_cast<size_t>(ones.size())}, lfs::core::Device::CUDA);
+            sky_gain_v_ = lfs::core::Tensor::zeros(
+                {static_cast<size_t>(ones.size())}, lfs::core::Device::CUDA);
+            sky_grad_gain_ = lfs::core::Tensor::zeros(
+                {static_cast<size_t>(ones.size())}, lfs::core::Device::CUDA);
+        }
+        float* gain_row = nullptr;
+        float* gain_m_row = nullptr;
+        float* gain_v_row = nullptr;
+        const bool has_gain = params.sky_sh_rgb_gain && sky_gain_.is_valid();
+        if (has_gain) {
+            auto index_it = sky_camera_index_.find(cam.uid());
+            const size_t index = index_it != sky_camera_index_.end() ? index_it->second : 0;
+            if (index < static_cast<size_t>(sky_gain_cameras_)) {
+                gain_row = sky_gain_.ptr<float>() + index * 3;
+                gain_m_row = sky_gain_m_.ptr<float>() + index * 3;
+                gain_v_row = sky_gain_v_.ptr<float>() + index * 3;
+            }
+        }
+        if (gain_row == nullptr) {
+            gain_m_row = nullptr;
+            gain_v_row = nullptr;
+        }
+        if (sky_grad_gain_.is_valid()) {
+            sky_grad_gain_.zero_();
+        }
+        sky_grad_coeffs_.zero_();
+        sky_loss_scalar_.zero_();
+        sky_loss_count_.zero_();
+
+        kernels::launch_sky_sh_loss(image.ptr<float>(), gt.ptr<float>(),
+                                    alpha_tile.ptr<float>(), mask_tile.ptr<float>(),
+                                    background.ptr<float>(),
+                                    sky_ray_buffer_.ptr<float>(),
+                                    cam.world_view_transform_ptr(),
+                                    gain_row,
+                                    width, height,
+                                    sky_grad_coeffs_.ptr<float>(),
+                                    gain_row != nullptr ? sky_grad_gain_.ptr<float>() : nullptr,
+                                    sky_loss_scalar_.ptr<float>(),
+                                    sky_loss_count_.ptr<float>(),
+                                    sky_loss_scalar_.stream());
+        kernels::launch_sky_sh_loss_finalize(sky_grad_coeffs_.ptr<float>(),
+                                             gain_row != nullptr ? sky_grad_gain_.ptr<float>() : nullptr,
+                                             sky_loss_scalar_.ptr<float>(),
+                                             sky_loss_count_.ptr<float>(),
+                                             kernels::kSkyShCoeffs * 3,
+                                             gain_row != nullptr,
+                                             sky_loss_scalar_.stream());
+
+        ++sky_sh_step_;
+        const float lr = params.sky_sh_lr > 0.0f ? params.sky_sh_lr : 1e-3f;
+        kernels::launch_sky_sh_adam(sky_sh_coeffs_.ptr<float>(), sky_grad_coeffs_.ptr<float>(),
+                                    sky_sh_m_.ptr<float>(), sky_sh_v_.ptr<float>(),
+                                    kernels::kSkyShCoeffs * 3, lr, sky_sh_step_,
+                                    sky_loss_scalar_.stream());
+        if (gain_row != nullptr) {
+            kernels::launch_sky_sh_adam(gain_row, sky_grad_gain_.ptr<float>(),
+                                        gain_m_row, gain_v_row,
+                                        3, lr, sky_sh_step_, sky_loss_scalar_.stream());
+        }
+
+        return sky_loss_scalar_;
+    }
+
     Trainer::RetryDecision Trainer::classify_forward_retry(
         const lfs::Error& forward_error,
         MutationStamp /*stamp*/,
@@ -7415,6 +7791,10 @@ namespace lfs::training {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
                     bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter);
+                } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::SkySH) {
+                    LFS_VRAM_SCOPE("train.sky_sh_background");
+                    LOG_VRAM_DIFF("train.sky_sh_background");
+                    bg_image = get_sky_background_for_camera(*cam);
                 }
 
                 // Per-camera maps cached from the target must not see a per-iteration background.
@@ -8267,6 +8647,7 @@ namespace lfs::training {
                         PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::LossBegin, iter);
                         lfs::core::Tensor tile_loss;
                         lfs::core::Tensor tile_grad;
+                        lfs::core::Tensor sky_loss_tile;
                         lfs::core::Tensor tile_mask_regularization_loss;
 
                         {
@@ -8344,9 +8725,14 @@ namespace lfs::training {
                                     step_params, iter, tile_mask_regularization_loss);
                                 reported_image_loss = tile_loss;
                             }
+                            // Sky band colours train only B(dir); this loss emits no Gaussian gradient.
+                            sky_loss_tile = compute_sky_sh_loss(*cam, corrected_image, gt_tile, mask,
+                                                                output.alpha, bg_image, step_params);
                         }
 
                         loss_tensor_gpu = loss_tensor_gpu + tile_loss;
+                        if (sky_loss_tile.is_valid() && sky_loss_tile.numel() > 0)
+                            loss_tensor_gpu = loss_tensor_gpu + sky_loss_tile;
                         tiles_processed++;
                         nvtxRangePop(); // compute_photometric_loss
                         if (live_vram_profiler_enabled()) {
@@ -8468,6 +8854,7 @@ namespace lfs::training {
                         PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::LossBegin, iter);
                         lfs::core::Tensor tile_loss;
                         lfs::core::Tensor tile_grad;
+                        lfs::core::Tensor sky_loss_tile;
                         lfs::core::Tensor tile_mask_regularization_loss;
                         std::optional<lfs::training::kernels::DecoupledRawGradient> tile_raw_gradient;
                         std::optional<RawGradientResidual> tile_raw_residual;
@@ -8630,6 +9017,9 @@ namespace lfs::training {
                                     structure_map, step_params, iter, tile_mask_regularization_loss);
                                 reported_image_loss = tile_loss;
                             }
+                            // Sky band colours train only B(dir); this loss emits no Gaussian gradient.
+                            sky_loss_tile = compute_sky_sh_loss(*cam, corrected_image, gt_tile, mask_tile,
+                                                                output.alpha, bg_image, step_params);
                         }
 
                         if ((run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
@@ -9457,6 +9847,8 @@ namespace lfs::training {
                         }
 
                         loss_tensor_gpu = loss_tensor_gpu + tile_loss;
+                        if (sky_loss_tile.is_valid() && sky_loss_tile.numel() > 0)
+                            loss_tensor_gpu = loss_tensor_gpu + sky_loss_tile;
                         tiles_processed++;
                         nvtxRangePop();
 

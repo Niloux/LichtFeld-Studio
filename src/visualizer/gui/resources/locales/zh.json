@@ -761,6 +761,7 @@
     "options.bg.modulation": "调制",
     "options.bg.image": "图像",
     "options.bg.random": "随机",
+    "options.bg.sky_sh": "可学习天空 (SH)",
     "button.clear": "清除",
     "button.switch_edit_mode": "编辑模式",
     "tooltip": {
@@ -823,7 +824,8 @@
           "color": "使用选定的固定背景色。适合数据集有已知一致背景，或希望训练更可预测的情况。",
           "modulation": "用正弦颜色改变纯 RGB 背景。用于避免空/透明区域锁定到单一颜色，同时又不想使用过强的全噪声。",
           "image": "使用选定的背景图。适合训练需要匹配已知 background plate 的情况。",
-          "random": "每个 step 生成逐像素 RGB 噪声背景。用于强力防止透明区域拟合到任何固定背景。"
+          "random": "每个 step 生成逐像素 RGB 噪声背景。用于强力防止透明区域拟合到任何固定背景。",
+          "sky_sh": "用低阶球谐学习方向函数天空 B(dir)，合成 C = rgb + (1 - alpha) * B。天空带颜色只监督 B，前景像素仍走原有掩码损失。"
         },
         "resize_factor": {
           "1": "以原始图像分辨率训练",

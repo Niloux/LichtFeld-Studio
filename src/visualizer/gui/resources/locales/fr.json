@@ -761,6 +761,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Image",
     "options.bg.random": "Aléatoire",
+    "options.bg.sky_sh": "Ciel appris (SH)",
     "button.clear": "Effacer",
     "button.switch_edit_mode": "Mode Édition",
     "tooltip": {
@@ -823,7 +824,8 @@
           "color": "Utilise la couleur de fond fixe choisie. Idéal pour un fond connu et cohérent ou un entraînement prévisible.",
           "modulation": "Fait varier un fond RGB uni avec des couleurs sinusoïdales au fil des étapes. Utilisez-le pour éviter qu'une zone vide/transparente se fixe sur une seule couleur, sans bruit complet.",
           "image": "Utilise l'image de fond choisie. Idéal quand l'entraînement doit correspondre à une plaque de fond connue.",
-          "random": "Génère un bruit RGB par pixel à chaque étape. Utilisez-le pour empêcher fortement les régions transparentes de s'adapter à un fond fixe."
+          "random": "Génère un bruit RGB par pixel à chaque étape. Utilisez-le pour empêcher fortement les régions transparentes de s'adapter à un fond fixe.",
+          "sky_sh": "Apprend un ciel d'ordre faible en harmoniques sphériques B(dir) à partir des pixels de ciel et compose C = rgb + (1 - alpha) * B. Les couleurs du ciel n'entraînent que B ; le premier plan garde la perte masquée."
         },
         "resize_factor": {
           "1": "Entraîner à la résolution originale d'image",

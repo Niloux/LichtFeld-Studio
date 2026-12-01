@@ -2141,6 +2141,8 @@ class BackgroundMode(enum.Enum):
 
     RANDOM = 3
 
+    SKY_SH = 4
+
 class OptimizationParams:
     def __init__(self) -> None: ...
 
@@ -2659,6 +2661,20 @@ class OptimizationParams:
 
     @bg_image_path.setter
     def bg_image_path(self, arg: str, /) -> None: ...
+
+    @property
+    def sky_sh_lr(self) -> float:
+        """Adam learning rate for the learned sky SH background (bg_mode = sky_sh)"""
+
+    @sky_sh_lr.setter
+    def sky_sh_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def sky_sh_rgb_gain(self) -> bool:
+        """Enable an optional per-frame RGB gain on the learned sky background"""
+
+    @sky_sh_rgb_gain.setter
+    def sky_sh_rgb_gain(self, arg: bool, /) -> None: ...
 
     @property
     def random(self) -> bool:

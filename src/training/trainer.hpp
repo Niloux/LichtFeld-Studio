@@ -595,6 +595,23 @@ namespace lfs::training {
 
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
 
+        // --- Learned sky background (BackgroundMode::SkySH) ---
+        // B(dir) is a degree-3 SH expansion (16 coefficients per RGB channel) evaluated per pixel
+        // from the camera ray in `get_sky_background_for_camera`. The sky loss trains only these
+        // coefficients (and the optional per-frame gain): its gradient never reaches the Gaussians.
+        void ensure_sky_sh_initialized();
+        void initialize_sky_sh_from_dataset();
+        void reset_sky_sh_state();
+        lfs::core::Tensor get_sky_background_for_camera(const lfs::core::Camera& cam);
+        lfs::core::Tensor compute_sky_sh_loss(
+            const lfs::core::Camera& cam,
+            const lfs::core::Tensor& image,
+            const lfs::core::Tensor& gt,
+            const lfs::core::Tensor& mask,
+            const lfs::core::Tensor& alpha,
+            const lfs::core::Tensor& background,
+            const lfs::core::param::OptimizationParameters& params);
+
         // Protected method for processing a single training step
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
             int iter,
@@ -902,6 +919,33 @@ namespace lfs::training {
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+
+        // SkySH background state: SH coefficients, Adam moments, optional per-frame gain, and the
+        // per-camera ray/K caches used to evaluate B(dir) at every pixel.
+        struct SkyShCameraCache {
+            lfs::core::Tensor K;          // [9] CUDA, row-major intrinsics
+            lfs::core::Tensor radial;     // [4] or [6] CUDA, padded like the rasterizer upload
+            lfs::core::Tensor tangential; // [2] or [4] CUDA (thin-prism slot for THIN_PRISM_FISHEYE)
+            lfs::core::Tensor thin_prism; // [4] CUDA, THIN_PRISM_FISHEYE only
+            lfs::core::CameraModelType model = lfs::core::CameraModelType::PINHOLE;
+        };
+        std::unordered_map<int, SkyShCameraCache> sky_camera_cache_;
+        std::unordered_map<int, size_t> sky_camera_index_;
+        lfs::core::Tensor sky_sh_coeffs_;
+        lfs::core::Tensor sky_sh_m_;
+        lfs::core::Tensor sky_sh_v_;
+        lfs::core::Tensor sky_gain_;
+        lfs::core::Tensor sky_gain_m_;
+        lfs::core::Tensor sky_gain_v_;
+        lfs::core::Tensor sky_grad_coeffs_;
+        lfs::core::Tensor sky_grad_gain_;
+        lfs::core::Tensor sky_loss_scalar_;
+        lfs::core::Tensor sky_loss_count_;
+        lfs::core::Tensor sky_bg_buffer_;
+        lfs::core::Tensor sky_ray_buffer_;
+        bool sky_sh_initialized_ = false;
+        int sky_sh_step_ = 0;
+        int sky_gain_cameras_ = 0;
         std::unique_ptr<TrainingProgress> progress_;
         size_t train_dataset_size_ = 0;
         std::shared_ptr<CameraLossHeatmapState> camera_loss_heatmap_;

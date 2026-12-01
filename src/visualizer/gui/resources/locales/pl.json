@@ -761,6 +761,7 @@
     "options.bg.modulation": "Modulacja",
     "options.bg.image": "Obraz",
     "options.bg.random": "Losowe",
+    "options.bg.sky_sh": "Uczone niebo (SH)",
     "button.clear": "Wyczyść",
     "button.switch_edit_mode": "Tryb Edycji",
     "tooltip": {
@@ -823,7 +824,8 @@
           "color": "Uzywa wybranego stalego koloru tla. Najlepsze przy znanym, spojnym tle albo przewidywalnym treningu.",
           "modulation": "Zmienia jednolite tlo RGB kolorami sinusoidalnymi. Używaj, gdy puste/przezroczyste obszary nie powinny trzymac sie jednej barwy, ale pelny szum bylby zbyt mocny.",
           "image": "Uzywa wybranego obrazu tla. Najlepsze, gdy trening ma pasowac do znanej background plate.",
-          "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla."
+          "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla.",
+          "sky_sh": "Uczy niskorzędowe niebo B(dir) za pomocą harmonik sferycznych z pikseli pasma nieba i kompozytuje C = rgb + (1 - alpha) * B. Kolory nieba trenują tylko B; pierwszy plan zachowuje maskowaną stratę."
         },
         "resize_factor": {
           "1": "Trenuj w oryginalnej rozdzielczości obrazu",

@@ -650,6 +650,7 @@ EXPECTED_SELECT_ROWS = {
             (1, "training.options.bg.modulation"),
             (2, "training.options.bg.image"),
             (3, "training.options.bg.random"),
+            (4, "training.options.bg.sky_sh"),
         ),
     ),
     "normal_loss_space": (
@@ -717,6 +718,8 @@ EXPECTED_ADVANCED_IDS = (
     "ppisp_reg_weight",
     "ppisp_warmup_steps",
     "ppisp_holdout_appearance",
+    "sky_sh_lr",
+    "sky_sh_rgb_gain",
 )
 
 
@@ -752,7 +755,7 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 119
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 121
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -804,9 +807,15 @@ def test_registry_placement_groups_auto_rows_and_leaves_new_ones_in_more_paramet
     assert resolved["learning_rates_registry"] == (
         "means_lr_end", "ray_depth_lr", "scaling_lr_end", "late_lr_anneal", "cropbox_lr_scale"
     )
-    # Crop-at-end has no curated placement and remains in More Parameters.
-    assert sorted(placed) == sorted(set(EXPECTED_ADVANCED_IDS) - {"crop_to_cropbox"})
-    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == ("crop_to_cropbox",)
+    # Crop-at-end and the sky-SH knobs have no curated placement and remain in More Parameters.
+    assert sorted(placed) == sorted(
+        set(EXPECTED_ADVANCED_IDS) - {"crop_to_cropbox", "sky_sh_lr", "sky_sh_rgb_gain"}
+    )
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (
+        "crop_to_cropbox",
+        "sky_sh_lr",
+        "sky_sh_rgb_gain",
+    )
 
     future_group = {
         "properties": [*group_info["properties"], {"id": "future_scalar", "type": "float"}]
@@ -814,6 +823,8 @@ def test_registry_placement_groups_auto_rows_and_leaves_new_ones_in_more_paramet
     resolved = {run.id: run.prop_ids for run in property_view.resolve_runs(future_group)}
     assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (
         "crop_to_cropbox",
+        "sky_sh_lr",
+        "sky_sh_rgb_gain",
         "future_scalar",
     )
 

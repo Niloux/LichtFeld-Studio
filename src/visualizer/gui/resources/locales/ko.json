@@ -761,6 +761,7 @@
     "options.bg.modulation": "변조",
     "options.bg.image": "이미지",
     "options.bg.random": "무작위",
+    "options.bg.sky_sh": "학습된 하늘 (SH)",
     "button.clear": "지우기",
     "button.switch_edit_mode": "편집 모드",
     "tooltip": {
@@ -823,7 +824,8 @@
           "color": "선택한 fixed background color 를 사용합니다. known consistent background 가 있거나 predictable training 을 원할 때 적합합니다.",
           "modulation": "sinusoidal colors 로 solid RGB background 를 변화시킵니다. empty/transparent regions 가 하나의 fixed color 에 고정되지 않게 하고 싶지만 full noise 는 너무 강할 때 사용합니다.",
           "image": "선택한 background image 를 사용합니다. training 이 known background plate 와 맞아야 할 때 적합합니다.",
-          "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다."
+          "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다.",
+          "sky_sh": "하늘 밴드 pixel 로 저차 구면 조화 함수 하늘 B(dir) 을 학습하고 C = rgb + (1 - alpha) * B 로 합성합니다. 하늘 색은 B 만 학습하며 전경 pixel 은 기존 masked loss 를 유지합니다."
         },
         "resize_factor": {
           "1": "원본 이미지 해상도로 훈련",

@@ -1117,10 +1117,24 @@ namespace lfs::core::param {
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
-                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"}},
+                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
+                        {"SkySH", BackgroundMode::SkySH, "training.options.bg.sky_sh", "sky_sh"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
+            .all_strategies()
+            .float_prop(&OptimizationParameters::sky_sh_lr,
+                        "sky_sh_lr", "Sky SH Learning Rate", d.sky_sh_lr,
+                        1e-6f, 0.1f,
+                        "Adam learning rate for the learned low-order SH sky background "
+                        "(bg_mode = sky_sh); the sky is initialised from high-confidence sky pixels",
+                        PropUIHint::Input)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::sky_sh_rgb_gain,
+                       "sky_sh_rgb_gain", "Sky Per-Frame RGB Gain", d.sky_sh_rgb_gain,
+                       "Optional per-frame RGB gain multiplying the learned sky B(dir), default off")
+            .flags(PROP_ADVANCED)
             .all_strategies()
             .build();
     }

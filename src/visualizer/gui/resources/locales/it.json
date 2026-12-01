@@ -774,6 +774,7 @@
     "options.bg.modulation": "Modulazione",
     "options.bg.image": "Immagine",
     "options.bg.random": "Casuale",
+    "options.bg.sky_sh": "Cielo appreso (SH)",
     "button.clear": "Cancella",
     "button.switch_edit_mode": "Modalità Modifica",
     "tooltip": {
@@ -836,7 +837,8 @@
           "color": "Usa il colore di sfondo fisso selezionato. Ideale con uno sfondo noto e coerente o per training prevedibile.",
           "modulation": "Varia uno sfondo RGB solido con colori sinusoidali durante i passi. Usalo per evitare che aree vuote/trasparenti si fissino su un colore, senza rumore completo.",
           "image": "Usa l immagine di sfondo selezionata. Ideale quando il training deve corrispondere a una background plate nota.",
-          "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso."
+          "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso.",
+          "sky_sh": "Apprende un cielo di ordine basso in armoniche sferiche B(dir) dai pixel del cielo e compone C = rgb + (1 - alpha) * B. I colori del cielo addestrano solo B; il primo piano mantiene la loss mascherata."
         },
         "resize_factor": {
           "1": "Allena alla risoluzione originale dell'immagine",

@@ -195,7 +195,8 @@ namespace lfs::core {
             SolidColor, // Use bg_color RGB values
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
-            Random      // Random per-pixel colors each iteration
+            Random,     // Random per-pixel colors each iteration
+            SkySH       // Learned low-order SH sky: background B(dir) supervised by sky pixels only
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -347,6 +348,10 @@ namespace lfs::core {
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path
+            // SkySH background (bg_mode == SkySH): per-direction colour B(dir) as degree-3 SH,
+            // initialised to the mean high-confidence sky colour and supervised only on sky pixels.
+            float sky_sh_lr = 1e-3f;       // Adam learning rate for the SH coefficients
+            bool sky_sh_rgb_gain = false;  // Optional per-frame RGB gain multiplying B(dir)
 
             // Bilateral grid parameters
             bool use_bilateral_grid = false;

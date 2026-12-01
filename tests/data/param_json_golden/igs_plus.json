@@ -132,6 +132,8 @@
   "sh_degree_interval": 1000,
   "sh_rest_reg": 0.0,
   "shs_lr": 0.004999999888241291,
+  "sky_sh_lr": 0.0010000000474974513,
+  "sky_sh_rgb_gain": false,
   "start_refine": 500,
   "steps_scaler": 1.0,
   "stop_refine": 15000,
