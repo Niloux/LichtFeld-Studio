@@ -64,6 +64,10 @@
         <span class="setting-row__label-col">@tr:mesh.texture_cross_view_color</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_cross_view_color" /></label>
       </div>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.drop_unobserved_faces">
+        <span class="setting-row__label-col">@tr:mesh.drop_unobserved_faces</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_drop_unobserved_faces" /></label>
+      </div>
       </div>
     </div>
     <div class="separator"></div>

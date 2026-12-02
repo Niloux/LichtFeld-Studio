@@ -152,9 +152,14 @@ namespace lfs::training {
         if (marked == 0) {
             return 0;
         }
+        const float err_weight = (_vcp_protect_active && _rank_err_norm.is_valid() &&
+                                  _rank_err_norm.numel() == n)
+                                         ? std::clamp(_params->mrnf_vcp_retire_weight, 0.0f, 1.0f)
+                                         : 0.0f;
+        const float* err_norm = err_weight > 0.0f ? _rank_err_norm.ptr<float>() : nullptr;
         Tensor key = Tensor::empty({n}, Device::CUDA, DataType::Float32);
         mrnf_strategy::launch_mrnf_retire_key(_blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
-                                              MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>());
+                                              MRNF_RETIRE_DEAD_PEAK, err_norm, err_weight, n, key.ptr<float>());
         Tensor rows = Tensor::empty({marked}, Device::CUDA, DataType::Int64);
         mrnf_strategy::launch_lowest_eligible_rows(key.ptr<float>(), eligible.ptr<bool>(), n, marked,
                                                    rows.ptr<int64_t>());

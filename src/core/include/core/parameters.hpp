@@ -407,10 +407,11 @@ namespace lfs::core {
             float grow_fraction = 0.07f;
             size_t grow_until_iter = 15000;
             float opacity_decay = 0.004f;
-            // Extra opacity floor swept every few thousand steps over the second half of
-            // refinement, so faint splats that survived the 1/255 prune cannot reach the mesh.
-            // 0 disables the sweep.
-            float mrnf_opacity_prune = 0.01f;
+            // Multi-view error ranking (VCP-style). Protect keeps splats that carry window error
+            // from being retired/exchanged while growth can refill their slots.
+            bool mrnf_vcp_protect = false;
+            float mrnf_vcp_retire_weight = 0.15f;
+            float mrnf_vcp_exchange_weight = 0.4f;
             float scale_decay = 0.002f;
             float means_noise_weight = 50.0f;
             float bounds_percentile = 0.8f;

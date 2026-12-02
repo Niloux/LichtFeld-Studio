@@ -140,23 +140,53 @@ namespace lfs::training::mrnf_strategy {
     }
 
     __global__ void mrnf_retire_key_kernel(const float* __restrict__ peak, const float* __restrict__ raw_opacities,
-                                           const float dead_peak, const size_t N, float* __restrict__ key) {
+                                           const float dead_peak, const float* __restrict__ err_norm,
+                                           const float err_weight, const size_t N, float* __restrict__ key) {
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
         const float p = peak[idx];
-        // Dead rows land in [-1, -1 + dead_peak), below every reach in [0, 1].
-        key[idx] = p < dead_peak ? p - 1.0f : row_reach(p, raw_opacities[idx]);
+        // Dead rows land in [-1, -1 + dead_peak), below every live key, so the error mix never reorders them.
+        if (p < dead_peak) {
+            key[idx] = p - 1.0f;
+            return;
+        }
+        const float reach = row_reach(p, raw_opacities[idx]);
+        key[idx] = (err_norm != nullptr && err_weight > 0.0f)
+                       ? (1.0f - err_weight) * reach + err_weight * err_norm[idx]
+                       : reach;
     }
-    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, const float dead_peak, const size_t N,
+    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, const float dead_peak,
+                                const float* err_norm, const float err_weight, const size_t N,
                                 float* key, void* stream) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(peak, raw_opacities, dead_peak, N, key);
+        mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(peak, raw_opacities, dead_peak, err_norm, err_weight,
+                                                          N, key);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.retire_key");
+    }
+
+    __global__ void mrnf_vcp_error_norm_kernel(const float* __restrict__ error,
+                                               const float* __restrict__ densification_info,
+                                               const float scale, const size_t N, float* __restrict__ out) {
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (idx >= N)
+            return;
+        const float views = densification_info[3 * N + idx];
+        out[idx] = views > 0.0f ? fminf(fmaxf(error[idx] / scale, 0.0f), 1.0f) : 0.5f;
+    }
+    void launch_mrnf_vcp_error_norm(const float* error, const float* densification_info, const float scale,
+                                    const size_t N, float* out, void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        mrnf_vcp_error_norm_kernel<<<blocks, threads, 0, s>>>(error, densification_info, scale, N, out);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.vcp_error_norm");
     }
 
 } // namespace lfs::training::mrnf_strategy

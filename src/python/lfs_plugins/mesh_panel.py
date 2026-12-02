@@ -17,6 +17,7 @@ PLY, GLB, PLY_AND_GLB = 0, 1, 2
 
 SPECS = {
     "voxel_size": ScrubFieldSpec(0, 10, .001, "%.4g"),
+    "iso_threshold": ScrubFieldSpec(0.01, 0.99, .01, "%.3g"),
     "view_stride": ScrubFieldSpec(1, 64, 1, "%.0f"),
     "full_weight_range": ScrubFieldSpec(0, 1000, .1, "%.3g"),
     "min_views": ScrubFieldSpec(1, 64, 1, "%.0f"),
@@ -40,7 +41,8 @@ SPECS = {
     "texture_sharpen": ScrubFieldSpec(0, 2, .05, "%.2g"),
     "lod_levels": ScrubFieldSpec(1, 4, 1, "%.0f"),
 }
-LABELS = {"voxel_size": "main_panel.voxel_size", "view_stride": "mesh.view_stride",
+LABELS = {"voxel_size": "main_panel.voxel_size", "iso_threshold": "mesh.iso_threshold",
+          "view_stride": "mesh.view_stride",
           "full_weight_range": "mesh.full_weight_range", "min_views": "mesh.min_views",
           "simplify_error": "mesh.simplify_error",
           "simplify_color_weight": "mesh.simplify_color_weight",
@@ -69,7 +71,7 @@ CONTAINERS = {"voxel_size": "mesh-shared-fields", "texel_size": "mesh-texture-fi
 class MeshPanel(Panel):
     def __init__(self):
         self.handle = None
-        self.values = dict(voxel_size=.0, view_stride=1, full_weight_range=1., min_views=2,
+        self.values = dict(voxel_size=.0, iso_threshold=.3, view_stride=1, full_weight_range=1., min_views=2,
                            simplify_error=.0,
                            simplify_color_weight=.2,
                            trunc_gradient=1.25, trunc_cap=0., clean_topology=1, clean_non_manifold=1,
@@ -79,6 +81,7 @@ class MeshPanel(Panel):
                            remove_isolated_small_components=1, isolated_component_max_faces=150,
                            isolated_component_neighbor_radius=8.,
                            max_range=0., texel_size=0., bake_texture=True,
+                           drop_unobserved_faces=True,
                            texture_size=4096, texture_sharpen=.5, lod_levels=4,
                            local_seam_leveling=False, own_pixel_sampling=True, cross_view_color=True,
                            seam_thinning=True, reproject_vertex_colors=True,
@@ -176,7 +179,9 @@ class MeshPanel(Panel):
                              simplify_seam_thinning=bool(self.values["seam_thinning"]),
                              reproject_vertex_colors=bool(self.values["reproject_vertex_colors"]),
                              bake_texture=bool(self.values["bake_texture"]),
-                             surface_method=int(self.values["surface_method"]))
+                             surface_method=int(self.values["surface_method"]),
+                             iso_threshold=self.values["iso_threshold"],
+                             drop_unobserved_faces=bool(self.values["drop_unobserved_faces"]))
             self.close_when_done = True
         except (RuntimeError, TypeError, ValueError) as exc:
             key = getattr(exc, "message_key", "")
@@ -215,6 +220,8 @@ class MeshPanel(Panel):
         model.bind("mesh_use_file", lambda: self.values["use_file"], lambda value: self.set_value("use_file", bool(value)))
         model.bind("mesh_bake_texture", lambda: self.values["bake_texture"],
                    lambda value: self.set_value("bake_texture", bool(value)))
+        model.bind("mesh_drop_unobserved_faces", lambda: self.values["drop_unobserved_faces"],
+                   lambda value: self.set_value("drop_unobserved_faces", bool(value)))
         model.bind("mesh_local_seam_leveling", lambda: self.values["local_seam_leveling"],
                    lambda value: self.set_value("local_seam_leveling", bool(value)))
         model.bind("mesh_own_pixel_sampling", lambda: self.values["own_pixel_sampling"],

@@ -260,10 +260,16 @@ namespace lfs::training {
                 out.u32(0); // instances
                 out.u32(kTriangles);
                 const size_t first = all.page_first_face[page], last = all.page_first_face[page + 1];
-                indices.resize((last - first) * 3);
-                for (size_t f = first; f < last; ++f)
+                // Faces the bake found no photo texel for would ship as the fallback gray, so leave them out.
+                const bool cull_hidden = !all.face_hidden.empty();
+                indices.clear();
+                indices.reserve((last - first) * 3);
+                for (size_t f = first; f < last; ++f) {
+                    if (cull_hidden && all.face_hidden[f])
+                        continue;
                     for (size_t c = 0; c < 3; ++c)
-                        indices[(f - first) * 3 + c] = static_cast<uint32_t>(size_t(all.faces[f][c]) - level.first_vertex);
+                        indices.push_back(static_cast<uint32_t>(size_t(all.faces[f][c]) - level.first_vertex));
+                }
                 out.u32(static_cast<uint32_t>(indices.size()));
                 out.bytes(indices.data(), indices.size() * sizeof(uint32_t));
                 out.close();

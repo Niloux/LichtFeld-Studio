@@ -247,6 +247,7 @@ namespace lfs::training {
                             std::isfinite(s.simplify_error) && s.simplify_error >= 0 && std::isfinite(s.max_range) && s.max_range >= 0 &&
                             std::isfinite(s.simplify_color_weight) && s.simplify_color_weight >= 0 &&
                             std::isfinite(s.trunc_gradient) && s.trunc_gradient >= 0 &&
+                            std::isfinite(s.iso_threshold) && s.iso_threshold > 0.f && s.iso_threshold < 1.f &&
                             std::isfinite(s.trunc_cap) && s.trunc_cap >= 0 && s.ear_cut_holes >= 0 &&
                             std::isfinite(s.spurious_edge_factor) && s.spurious_edge_factor >= 0 &&
                             std::isfinite(s.spurious_component_factor) && s.spurious_component_factor >= 0 &&
@@ -2604,6 +2605,114 @@ namespace lfs::training {
         return removed;
     }
 
+    // Marks the visible faces of small components that sit isolated from every other component, the same
+    // criteria the earlier cleanup uses. Runs after the bake, once the faces no photo colors are already
+    // hidden, so the surface a writer ships has no stray islands where the removed faces used to bridge.
+    // Marks rather than deletes: the pages already hold the faces' texels, and the page order must hold.
+    size_t hide_isolated_visible_components(SplatMesh& mesh, const int max_faces, const float neighbor_radius) {
+        if (max_faces <= 0 || neighbor_radius <= 0.f || mesh.face_hidden.empty() || mesh.faces.empty())
+            return 0;
+
+        const size_t face_count = mesh.faces.size();
+        const size_t vertex_count = mesh.vertices.size();
+
+        std::vector<std::vector<int32_t>> incident(vertex_count);
+        for (size_t f = 0; f < face_count; ++f) {
+            if (mesh.face_hidden[f])
+                continue;
+            for (const auto v : mesh.faces[f])
+                incident[v].push_back(static_cast<int32_t>(f));
+        }
+
+        std::vector<int32_t> face_label(face_count, -1);
+        std::vector<std::vector<uint32_t>> comp_faces, comp_vertices;
+        {
+            std::vector<int32_t> queue;
+            for (size_t start = 0; start < face_count; ++start) {
+                if (mesh.face_hidden[start] || face_label[start] >= 0)
+                    continue;
+                const int32_t label = static_cast<int32_t>(comp_faces.size());
+                queue.clear();
+                comp_faces.push_back({});
+                comp_vertices.push_back({});
+                queue.push_back(static_cast<int32_t>(start));
+                face_label[start] = label;
+                while (!queue.empty()) {
+                    const auto face = queue.back();
+                    queue.pop_back();
+                    comp_faces.back().push_back(static_cast<uint32_t>(face));
+                    for (const auto v : mesh.faces[face]) {
+                        comp_vertices.back().push_back(static_cast<uint32_t>(v));
+                        for (const auto next : incident[v])
+                            if (face_label[next] < 0) {
+                                face_label[next] = label;
+                                queue.push_back(next);
+                            }
+                    }
+                }
+                std::ranges::sort(comp_vertices.back());
+                comp_vertices.back().erase(std::ranges::unique(comp_vertices.back()).begin(), comp_vertices.back().end());
+            }
+        }
+
+        const int32_t num_comps = static_cast<int32_t>(comp_faces.size());
+        if (num_comps <= 1)
+            return 0;
+
+        auto cell_index = [&](const float coord) { return static_cast<int64_t>(std::floor(coord / neighbor_radius)); };
+        auto cell_key = [](const int64_t cx, const int64_t cy, const int64_t cz) -> uint64_t {
+            return static_cast<uint64_t>(cx) * 73856093ULL
+                 ^ static_cast<uint64_t>(cy) * 19349663ULL
+                 ^ static_cast<uint64_t>(cz) * 83492791ULL;
+        };
+        std::unordered_map<uint64_t, std::vector<int32_t>> cell_comps;
+        cell_comps.reserve(comp_vertices.size());
+        for (int32_t comp = 0; comp < num_comps; ++comp) {
+            std::vector<uint64_t> seen_cells;
+            seen_cells.reserve(comp_vertices[comp].size());
+            for (const auto v : comp_vertices[comp]) {
+                const auto& p = mesh.vertices[v];
+                seen_cells.push_back(cell_key(cell_index(p[0]), cell_index(p[1]), cell_index(p[2])));
+            }
+            std::ranges::sort(seen_cells);
+            seen_cells.erase(std::ranges::unique(seen_cells).begin(), seen_cells.end());
+            for (const auto key : seen_cells)
+                cell_comps[key].push_back(comp);
+        }
+
+        std::vector<char> drop_comp(num_comps, 0);
+        for (int32_t comp = 0; comp < num_comps; ++comp) {
+            if (comp_faces[comp].size() >= static_cast<size_t>(max_faces))
+                continue;
+            bool found_neighbor = false;
+            for (const auto v : comp_vertices[comp]) {
+                if (found_neighbor)
+                    break;
+                const auto& p = mesh.vertices[v];
+                const auto cx = cell_index(p[0]), cy = cell_index(p[1]), cz = cell_index(p[2]);
+                for (int64_t dx = -1; dx <= 1 && !found_neighbor; ++dx)
+                    for (int64_t dy = -1; dy <= 1 && !found_neighbor; ++dy)
+                        for (int64_t dz = -1; dz <= 1 && !found_neighbor; ++dz) {
+                            const auto it = cell_comps.find(cell_key(cx + dx, cy + dy, cz + dz));
+                            if (it == cell_comps.end())
+                                continue;
+                            for (const auto other : it->second)
+                                if (other != comp) { found_neighbor = true; break; }
+                        }
+            }
+            if (!found_neighbor)
+                drop_comp[comp] = 1;
+        }
+
+        size_t hidden = 0;
+        for (size_t f = 0; f < face_count; ++f)
+            if (!mesh.face_hidden[f] && drop_comp[face_label[f]]) {
+                mesh.face_hidden[f] = 1;
+                ++hidden;
+            }
+        return hidden;
+    }
+
     void compute_splat_mesh_normals(SplatMesh& mesh) {
         std::vector<std::array<double, 3>> sum(mesh.vertices.size(), {0., 0., 0.});
         double area = 0.;
@@ -3426,6 +3535,9 @@ namespace lfs::training {
                           cudaStream_t stream, const auto& report, const PPISP* appearance, const std::span<const std::pair<size_t, size_t>> page_groups) {
             const size_t page_count = mesh.page_first_face.size() - 1;
             mesh.pages.assign(page_count, {});
+            const bool drop_hidden = settings.drop_unobserved_faces;
+            if (drop_hidden)
+                mesh.face_hidden.assign(mesh.faces.size(), 1);
             core::GlobalArenaManager::instance().get_arena().release_idle_for_pressure();
             core::Tensor::trim_memory_pool();
             log_phase_mem("tex_start");
@@ -3739,6 +3851,7 @@ namespace lfs::training {
                     LFS_CUDA_CHECK(cudaMemcpyAsync(highs.data(), high.data() + 3 * from, n * 3 * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     LFS_CUDA_CHECK(cudaMemcpyAsync(bests.data(), best_weight.data() + from, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh texture download");
+                    std::vector<std::vector<uint32_t>> page_seen(last - first);
                     detail::parallel_for(last - first, kSimplifyThreads, [&](const size_t k) {
                         const size_t p = first + k;
                         texels[p] = rasterize_mesh_texels(mesh, batch.first_page + p);
@@ -3747,10 +3860,21 @@ namespace lfs::training {
                             throw collisionError("selection.operation_failed_generic", "A page rasterized differently the second time", ErrorCode::Internal);
                         std::vector<float> colors(page_texels * 3);
                         size_t seen_page = 0;
+                        std::vector<uint32_t> seen_faces;
+                        uint32_t current_face = ~0u;
+                        bool current_seen = false;
                         for (size_t t = 0; t < page_texels; ++t) {
                             const size_t at = offset + t;
+                            const uint32_t face = texels[p].faces[t];
+                            if (face != current_face) {
+                                if (current_seen)
+                                    seen_faces.push_back(current_face);
+                                current_face = face;
+                                current_seen = false;
+                            }
                             const bool seen = sum_weights[at] > 0.f;
                             seen_page += seen;
+                            current_seen = current_seen || seen;
                             if (!seen) {
                                 colors[3 * t] = colors[3 * t + 1] = colors[3 * t + 2] = -1.f;
                                 continue;
@@ -3766,6 +3890,10 @@ namespace lfs::training {
                             for (size_t c = 0; c < 3; ++c)
                                 colors[3 * t + c] = std::max((use_mean ? sums[3 * at + c] / sum_weights[at] : 0.f) + highs[3 * at + c] + level[c], 0.f);
                         }
+                        if (current_seen)
+                            seen_faces.push_back(current_face);
+                        if (drop_hidden)
+                            page_seen[p - first] = std::move(seen_faces);
                         seen_here += seen_page;
                         if (settings.texture_local_seam_leveling) {
                             const auto stats = level_mesh_page_seams(mesh, texels[p], face_views, batch.first_page + p, colors);
@@ -3783,6 +3911,10 @@ namespace lfs::training {
                         mesh.pages[batch.first_page + p] = encode_page_jpeg(image, side);
                         texels[p] = {};
                     });
+                    if (drop_hidden)
+                        for (size_t k = 0; k < last - first; ++k)
+                            for (const uint32_t face : page_seen[k])
+                                mesh.face_hidden[face] = 0;
                     first = last;
                 }
                 observed += seen_here;
@@ -3805,6 +3937,21 @@ namespace lfs::training {
             if (settings.texture_local_seam_leveling)
                 LOG_INFO("Mesh: local seam leveling, {} border texels, {} diffused, {} iterations, max {:.2f}/255",
                          seam_stats.seam_texels, seam_stats.band_texels, seam_stats.iterations, 255.f * seam_stats.max_delta);
+            if (drop_hidden) {
+                size_t hidden = 0;
+                for (const uint8_t flag : mesh.face_hidden)
+                    hidden += flag;
+                LOG_INFO("Mesh: {} of {} faces had no texel any photo colors ({:.1f}%), the writers skip them",
+                         hidden, mesh.face_hidden.size(), 100. * double(hidden) / double(std::max<size_t>(mesh.face_hidden.size(), 1)));
+                // Hiding those faces can strand small colored islands where they used to bridge to the rest.
+                // Hide those too, by the same small-and-isolated rule the geometry cleanup uses.
+                if (settings.remove_isolated_small_components && settings.isolated_component_max_faces > 0 && settings.voxel_size > 0.f) {
+                    const size_t isolated = hide_isolated_visible_components(
+                        mesh, settings.isolated_component_max_faces, settings.isolated_component_neighbor_radius * settings.voxel_size);
+                    if (isolated > 0)
+                        LOG_INFO("Mesh: {} more faces hidden as small isolated components left by the unseen drop", isolated);
+                }
+            }
         }
 
         // The surface from the depth of the views: fused, cleaned up, colored at its vertices and reduced.
@@ -3821,7 +3968,11 @@ namespace lfs::training {
             // Seven points per Gaussian: the centre plus the six axis ends, as the reference extracts them.
             // A single centre leaves the surface to be interpolated between distant splats.
             constexpr int kSamplesPerGaussian = 7;
-            constexpr float iso = .5f;
+            const float iso = settings.iso_threshold;
+            // The camera vote, carve normalization and occluded-interior test stay at the neutral 0.5 so
+            // iso_threshold only moves the final solid classification (role 5), not how the cameras place
+            // their surfaces. Letting it leak into those made the ground open holes when it was lowered.
+            constexpr float kFixedIso = .5f;
             constexpr float kAlphaThreshold = 1.f / 255.f;
             mesh.voxel_size = settings.voxel_size;
             mesh.truncation = settings.band();
@@ -4187,7 +4338,7 @@ namespace lfs::training {
                     const AdaptiveSampleParams params{.band_pixels = settings.adaptive_band_pixels,
                                                       .clean = .2f,
                                                       .deep_weight = .01f,
-                                                      .iso = iso,
+                                                      .iso = kFixedIso,
                                                       .max_range = settings.max_range,
                                                       .weight_range = settings.full_weight_range};
                     const auto moments = render_moments(camera, model, stream);
@@ -4223,7 +4374,7 @@ namespace lfs::training {
                 for (int i = 0; i < n; ++i) {
                     float front = 0.f;
                     if (weights[i] > 0.f) {
-                        const float carved = carves[i] > 0.f ? std::min(iso * solids[i] / (2.f * carves[i]), 1.f) : 1.f;
+                        const float carved = carves[i] > 0.f ? std::min(kFixedIso * solids[i] / (2.f * carves[i]), 1.f) : 1.f;
                         front = std::min(carved, votes[i] / weights[i]);
                         ++voted;
                     }
@@ -4233,7 +4384,7 @@ namespace lfs::training {
                     // interior. Leaving it unknown keeps the extraction from closing surfaces through it.
                     // A thin pole is safe here: its surface is close in the views that see it, whatever
                     // fraction of a pixel it covers.
-                    if (report && observed[i] > 0 && closest[i] <= 0.f && front >= iso)
+                    if (report && observed[i] > 0 && closest[i] <= 0.f && front >= kFixedIso)
                         cloud_unknown[size_t(i)] = 1;
                     front_sum += front;
                     static_sum += statics[i];

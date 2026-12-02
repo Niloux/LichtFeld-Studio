@@ -27,6 +27,11 @@ namespace lfs::core {
     struct SplatMeshSettings {
         float voxel_size = .0f; // 0 derives the voxel as 0.6x the model's median splat spacing
         int block_voxels = 8;
+        // Occupancy the adaptive surface counts as solid at, for the final classification only. Lower surfaces
+        // faint splats at the cost of noise; 0.5 is neutral. The camera depth vote, carve normalization and
+        // occluded-interior test stay fixed at 0.5, so this no longer moves the surface the cameras see.
+        // Ignored by the uniform method.
+        float iso_threshold = .3f;
         float truncation = 0.f;        // band around the surface; narrower than the depth spread opens holes. 0 = automatic
         // Widens the band where neighbouring pixels of a depth map disagree: band = max(trunc,
         // trunc_gradient * local depth step), capped at trunc_cap. 0 keeps trunc everywhere.
@@ -82,6 +87,9 @@ namespace lfs::core {
         // Bakes the texture pages and writes the OSGB model beside the PLY; off keeps the vertex colors only.
         // Until this switch existed, a texel size of 0 meant "no texture"; it now asks for the automatic size.
         bool bake_texture = true;
+        // Drops the faces no view picks while baking, the ones that would bake to the unobserved fallback
+        // gray: they carry no photo detail and only add useless patches to the OSGB. Off keeps them.
+        bool drop_unobserved_faces = true;
         float texel_size = 0.f;        // size of a texel on the surface; 0 derives it as a quarter of the voxel
         int texture_size = 4096;       // side of a texture page
         // Unsharp mask applied to every page before it is written, as OpenMVS does: out = in + amount * (in - blur).

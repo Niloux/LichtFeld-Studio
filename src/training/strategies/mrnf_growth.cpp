@@ -66,6 +66,30 @@ namespace lfs::training {
         }
     }
 
+    // VCP signal for this window: the window mean error over the active mean, clamped to [0, 1].
+    // Rows the window did not see with an error sit at 0.5, so an unseen row can never rank as
+    // low-error just because the view sampler skipped it.
+    lfs::core::Tensor MRNF::compute_vcp_error_norm() {
+        using namespace lfs::core;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0 || !_refine_weight_max.is_valid() || _refine_weight_max.numel() != n ||
+            !_splat_data->_densification_info.is_valid() || _splat_data->_densification_info.numel() < 4 * n) {
+            return {};
+        }
+        const size_t active = active_count();
+        const float error_scale = std::max(
+            (_free_mask.is_valid() ? _refine_weight_max.masked_fill(_free_mask.slice(0, 0, n), 0.0f)
+                                   : _refine_weight_max)
+                    .sum_scalar() /
+                static_cast<float>(std::max<size_t>(active, 1)),
+            std::numeric_limits<float>::min());
+        Tensor out = Tensor::empty({n}, Device::CUDA, DataType::Float32);
+        mrnf_strategy::launch_mrnf_vcp_error_norm(_refine_weight_max.ptr<float>(),
+                                                  _splat_data->_densification_info.ptr<float>(), error_scale, n,
+                                                  out.ptr<float>());
+        return out;
+    }
+
     bool MRNF::growth_exchange_active(const int iter) const {
         // Without a finite cap growth always has budget, so there is nothing to exchange.
         return _params && _params->max_cap > 0 && !_topology_frozen &&
@@ -199,7 +223,25 @@ namespace lfs::training {
         const Tensor views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n
                                  ? _exchange_view_count
                                  : Tensor::zeros({n}, Device::CUDA);
-        const Tensor ranked = _exchange_importance_sum.div(views.clamp_min(exchange_view_floor())).contiguous();
+        Tensor ranked = _exchange_importance_sum.div(views.clamp_min(exchange_view_floor())).contiguous();
+        const float err_weight = (_vcp_protect_active && _rank_err_norm.is_valid() &&
+                                  _rank_err_norm.numel() == n)
+                                         ? std::clamp(_params->mrnf_vcp_exchange_weight, 0.0f, 1.0f)
+                                         : 0.0f;
+        if (err_weight > 0.0f) {
+            // Normalise the contribution rank before mixing so its scale does not swamp the error
+            // term. The error enters with a positive sign: a high-error splat ranks higher and is
+            // protected, the opposite of the FastGS final prune, because here a victim's slot is
+            // immediately refilled by NEED where the error is.
+            const size_t eligible_count = static_cast<size_t>(eligible.count_nonzero());
+            const float median = mrnf_strategy::launch_kth_largest(
+                ranked.ptr<float>(), eligible.ptr<bool>(), n,
+                std::max<size_t>(1, (eligible_count + 1) / 2));
+            ranked = ranked.div(std::max(median, 1e-12f))
+                         .mul(1.0f - err_weight)
+                         .add(_rank_err_norm.mul(err_weight))
+                         .contiguous();
+        }
         mrnf_strategy::launch_lowest_eligible_rows(
             ranked.ptr<float>(), eligible.ptr<bool>(), n, count, victims.ptr<int64_t>());
         return victims;
@@ -260,6 +302,8 @@ namespace lfs::training {
         _exchange_birth = lfs::core::Tensor();
         reset_exchange_window_outputs();
         _exchange_free_before_growth = lfs::core::Tensor();
+        _rank_err_norm = lfs::core::Tensor();
+        _vcp_protect_active = false;
         _exchange_windows = 0;
     }
 

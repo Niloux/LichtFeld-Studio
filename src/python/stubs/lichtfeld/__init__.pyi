@@ -2664,7 +2664,9 @@ class OptimizationParams:
 
     @property
     def sky_sh_lr(self) -> float:
-        """Adam learning rate for the learned sky SH background (bg_mode = sky_sh)"""
+        """
+        Adam learning rate for the learned sky SH background (bg_mode = sky_sh)
+        """
 
     @sky_sh_lr.setter
     def sky_sh_lr(self, arg: float, /) -> None: ...

@@ -622,13 +622,32 @@ namespace lfs::core::param {
             .flags(PROP_ADVANCED)
             .strategies({"mrnf"})
             .all_strategies()
-            .float_prop(&OptimizationParameters::mrnf_opacity_prune,
-                        "mrnf_opacity_prune", "MRNF Opacity Sweep", d.mrnf_opacity_prune, 0.0f, 1.0f,
-                        "Opacity floor swept every few thousand steps over the second half of refinement; 0 disables")
-            .locale("training.thresholds.mrnf_opacity_prune")
-            .tooltip("training.tooltip.mrnf_opacity_prune")
-            .precision(4)
-            .ui_step(0.001)
+            .bool_prop(&OptimizationParameters::mrnf_vcp_protect,
+                       "mrnf_vcp_protect", "VCP Protect", d.mrnf_vcp_protect,
+                       "Keep splats that carry multi-view reconstruction error from MRNF retire and growth exchange")
+            .locale("training.advanced.mrnf_vcp_protect")
+            .tooltip("training.tooltip.mrnf_vcp_protect")
+            .flags(PROP_ADVANCED)
+            .strategies({"mrnf"})
+            .all_strategies()
+            .float_prop(&OptimizationParameters::mrnf_vcp_retire_weight,
+                        "mrnf_vcp_retire_weight", "VCP Retire Weight", d.mrnf_vcp_retire_weight, 0.0f, 1.0f,
+                        "Share of the retire key given to the multi-view error; 0 keeps the reach-only order")
+            .locale("training.advanced.mrnf_vcp_retire_weight")
+            .tooltip("training.tooltip.mrnf_vcp_retire_weight")
+            .precision(3)
+            .ui_step(0.01)
+            .flags(PROP_ADVANCED)
+            .strategies({"mrnf"})
+            .all_strategies()
+            .float_prop(&OptimizationParameters::mrnf_vcp_exchange_weight,
+                        "mrnf_vcp_exchange_weight", "VCP Exchange Weight", d.mrnf_vcp_exchange_weight, 0.0f, 1.0f,
+                        "Share of the exchange rank given to the multi-view error; 0 keeps the contribution-only order")
+            .locale("training.advanced.mrnf_vcp_exchange_weight")
+            .tooltip("training.tooltip.mrnf_vcp_exchange_weight")
+            .precision(3)
+            .ui_step(0.01)
+            .flags(PROP_ADVANCED)
             .strategies({"mrnf"})
             .all_strategies()
             .float_prop(&OptimizationParameters::scale_decay,

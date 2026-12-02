@@ -288,7 +288,13 @@ namespace lfs::training::mrnf_strategy {
         void* stream = nullptr);
 
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
-    // the reach of every other row, as in launch_mrnf_covered_factor.
-    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, size_t N, float* key,
-                                void* stream = nullptr);
+    // the reach of every other row, mixed with the optional multi-view error: (1 - err_weight) * reach +
+    // err_weight * err_norm. err_norm may be null, which keeps the reach-only order.
+    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, const float* err_norm,
+                                float err_weight, size_t N, float* key, void* stream = nullptr);
+
+    // Multi-view error signal per row in [0, 1]: clamp(error / scale, 0, 1) for rows the window saw with
+    // an error, 0.5 (neutral) otherwise. Rows the window did not see must not rank as low-error.
+    void launch_mrnf_vcp_error_norm(const float* error, const float* densification_info, float scale, size_t N,
+                                    float* out, void* stream = nullptr);
 } // namespace lfs::training::mrnf_strategy

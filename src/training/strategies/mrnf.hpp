@@ -189,6 +189,8 @@ namespace lfs::training {
         // Growth at the cap (mrnf_growth.cpp).
         void fold_step_error(int iter);
         void average_refine_error_over_views();
+        // Window error per splat in [0, 1], 0.5 for rows the window did not see (VCP signal).
+        [[nodiscard]] lfs::core::Tensor compute_vcp_error_norm();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
         void fold_need_into_refine_weights();
@@ -312,6 +314,8 @@ namespace lfs::training {
         lfs::core::Tensor _rendered_count;
         // Window error per splat: the compressed sum over views, the view mean from the start of refine().
         lfs::core::Tensor _refine_weight_max;
+        // Per-refine VCP signal, recomputed from the window before retire and growth exchange.
+        lfs::core::Tensor _rank_err_norm;
         lfs::core::Tensor _precomputed_edge_scores;
         bool _edge_precompute_valid = false;
         lfs::core::Tensor _edge_score_sum;
@@ -348,7 +352,7 @@ namespace lfs::training {
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise
         int _retire_first_iter = -1;                                            // first refine at the cap
         size_t _last_retired = 0;                                               // retirees of the current refine
-        int _last_opacity_sweep_iter = -1;                                      // last extra opacity sweep
+        bool _vcp_protect_active = false;                                       // VCP protect past the second half
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
 
         DensifyNScratch _densify_n_scratch;
