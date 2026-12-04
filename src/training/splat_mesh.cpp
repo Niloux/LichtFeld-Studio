@@ -4648,29 +4648,20 @@ namespace lfs::training {
                 const float delta = ob - oa;
                 t_edge[e] = delta != 0.f ? std::min(std::max((iso - oa) / delta, 0.f), 1.f) : .5f;
             }
-            // Evaluate the cut edges a chunk at a time: the view sampler builds six full-size host and
-            // device arrays, which on 51M edges is a 1.5 GB spike on top of the bisection's own arrays.
-            // Eight million edges cap that at about 0.25 GB, at the cost of rendering the moments a few
-            // more times; the chunk's own results are consumed before the next chunk starts.
-            constexpr size_t kBisectChunk = 8'000'000;
             for (int it = 0; it < bisect_iterations && edge_count > 0; ++it) {
-                for (size_t begin = 0; begin < edge_count; begin += kBisectChunk) {
-                    const size_t end = std::min(edge_count, begin + kBisectChunk);
-                    for (size_t e = begin; e < end; ++e) {
-                        const int a = int(edge_a[e]), b = int(edge_b[e]);
-                        const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
-                        for (int c = 0; c < 3; ++c)
-                            vertices[e][c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
-                    }
-                    const auto chunk_occ = evaluate_occ(
-                        reinterpret_cast<const float*>(vertices.data() + begin), int(end - begin), false);
-                    for (size_t e = begin; e < end; ++e) {
-                        const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
-                        if ((chunk_occ[e - begin] < iso ? int8_t(-1) : int8_t(1)) == side[e])
-                            t_lo[e] = t;
-                        else
-                            t_hi[e] = t;
-                    }
+                for (size_t e = 0; e < edge_count; ++e) {
+                    const int a = int(edge_a[e]), b = int(edge_b[e]);
+                    const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
+                    for (int c = 0; c < 3; ++c)
+                        vertices[e][c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
+                }
+                const auto mid_occ = evaluate_occ(reinterpret_cast<const float*>(vertices.data()), int(edge_count), false);
+                for (size_t e = 0; e < edge_count; ++e) {
+                    const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
+                    if ((mid_occ[e] < iso ? int8_t(-1) : int8_t(1)) == side[e])
+                        t_lo[e] = t;
+                    else
+                        t_hi[e] = t;
                 }
             }
             for (size_t e = 0; e < edge_count; ++e)
