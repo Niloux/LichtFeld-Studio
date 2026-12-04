@@ -82,6 +82,8 @@ namespace lfs::training {
             return params.dataset.min_track_length;
         }
 
+        lfs::Error initFileError(std::string message);
+
         void randomChoosePointCloud(lfs::core::PointCloud& point_cloud,
                                     const int target_count,
                                     const int seed = 0) {
@@ -438,8 +440,17 @@ namespace lfs::training {
             if (!params.init_path.has_value() || params.init_path->empty()) {
                 pendingInitMesh().clear();
             }
-            if (params.init_path.has_value() && !params.init_path->empty()) {
-                auto loaded = loadInitReplacementPointCloud(lfs::core::utf8_to_path(*params.init_path), true);
+
+            const bool use_init_path = params.init_path.has_value() && !params.init_path->empty();
+
+            if (data.point_cloud_mixed) {
+                // The loader already merged points3D.ply (dense) with points3D.bin (sparse)
+                // using the mix switch and voxel size from the training parameters.
+                point_cloud = data.point_cloud;
+                LOG_INFO("Mix init: using {} points merged from points3D.ply and points3D.bin", point_cloud->size());
+            } else if (use_init_path) {
+                const auto init_file = lfs::core::utf8_to_path(*params.init_path);
+                auto loaded = loadInitReplacementPointCloud(init_file, true);
                 if (!loaded) {
                     return lfs::Status::failure(loaded.error());
                 }
@@ -1035,7 +1046,9 @@ namespace lfs::training {
                     .progress = percentage,
                     .step = message}
                     .emit();
-            }};
+            },
+            .mix_ply_with_sparse = params.optimization.init_mix_with_sparse,
+            .mix_voxel_size = params.optimization.init_mix_voxel_size};
 
         LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(params.dataset.data_path));
         auto result = data_loader->load(params.dataset.data_path, load_options);
@@ -1198,7 +1211,9 @@ namespace lfs::training {
             .max_width = params.dataset.max_width,
             .images_folder = params.dataset.images,
             .min_track_length = effectiveMinTrackLengthForLoad(params),
-            .centralize = parse_centralize(params.dataset.centralize_dataset)};
+            .centralize = parse_centralize(params.dataset.centralize_dataset),
+            .mix_ply_with_sparse = params.optimization.init_mix_with_sparse,
+            .mix_voxel_size = params.optimization.init_mix_voxel_size};
         const auto data_path = lfs::core::path_to_utf8(params.dataset.data_path);
         auto load_result = lfs::io::Loader::create()->load(params.dataset.data_path, load_options);
         if (!load_result)
@@ -1362,6 +1377,8 @@ namespace lfs::training {
             point_cloud_to_use = *createRandomPointCloud(params);
         }
 
+        // The loader merges points3D.ply with points3D.bin when the mix switch is on,
+        // so the point cloud carried by the dataset node is already final here.
         if (!params.optimization.random && max_cap > 0 &&
             point_cloud_to_use.size() > static_cast<int64_t>(max_cap)) {
             LOG_WARN("Max cap ({}) is less than initial point count ({}), "

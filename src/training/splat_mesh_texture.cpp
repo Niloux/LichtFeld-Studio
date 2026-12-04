@@ -5,13 +5,19 @@
 #include "splat_mesh.hpp"
 #include "splat_mesh_parallel.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <span>
+#include <unordered_map>
 #include <xatlas/xatlas.h>
 
 namespace lfs::training {
@@ -25,6 +31,13 @@ namespace lfs::training {
         // Reaches what bilinear sampling reads from the edge of a chart.
         constexpr double kCoverageMarginTexels = .75;
         constexpr int kFillRings = 8;
+        constexpr int kMinPageSize = 256;
+        // Chart padding and packing waste, on top of the texels a chunk's area asks for.
+        constexpr double kPagePackingSlack = 1.8;
+        // The bounds of the photos' own detail: a finer texel would hold less than a photo pixel, a coarser one loses
+        // what the photos do hold. Same bounds as a tile's texel.
+        constexpr float kPhotoTexelMin = .002f;
+        constexpr float kPhotoTexelMax = .064f;
 
         struct AtlasDeleter {
             void operator()(xatlas::Atlas* atlas) const { xatlas::Destroy(atlas); }
@@ -32,6 +45,25 @@ namespace lfs::training {
 
         bool keep_going(xatlas::ProgressCategory, int, void* user) {
             return !static_cast<const std::stop_token*>(user)->stop_requested();
+        }
+
+        // A face's octave of photo detail, as twice the binary exponent of what one photo pixel covers there: the
+        // octaves over the photos' range are 2, 2.8, 4 ... 64 mm. An octave rounds down, so its texel is never coarser
+        // than the photos and at most 1.4 times finer.
+        [[nodiscard]] int texel_octave(const float gsd, const float fallback) {
+            const float detail = std::isfinite(gsd) && gsd > 0.f ? gsd : fallback;
+            return static_cast<int>(std::floor(std::log2(std::clamp(detail, kPhotoTexelMin, kPhotoTexelMax)) * 2.f));
+        }
+
+        [[nodiscard]] float octave_texel(const int octave) {
+            return std::clamp(std::exp2(.5f * float(octave)), kPhotoTexelMin, kPhotoTexelMax);
+        }
+
+        // The page side, rounded up to a power of two, that this many texels need.
+        [[nodiscard]] int page_side_for_texels(const double texels, const int max_page) {
+            const double side = std::sqrt(kPagePackingSlack * texels);
+            const auto power = std::bit_ceil(static_cast<uint32_t>(std::max(side, double(kMinPageSize))));
+            return std::min(static_cast<int>(power), max_page);
         }
     } // namespace
 
@@ -125,21 +157,94 @@ namespace lfs::training {
         }
     } // namespace
 
-    void unwrap_splat_mesh(SplatMesh& mesh, const float texel_size, const int page_size, const std::stop_token stop, const size_t piece_faces, const size_t group_faces) {
-        const float max_extent = kPieceShareOfPage * float(page_size) * texel_size;
-        const auto ranges = split_mesh_into_pieces(mesh, piece_faces, max_extent, kUnwrapThreads);
+    void unwrap_splat_mesh(SplatMesh& mesh, const float texel_size, const int max_page, const std::stop_token stop, const size_t piece_faces,
+                           const size_t group_faces, const std::span<const float> vertex_gsd, const int level) {
+        // A run of faces unwrapped at one texel, and the pages one or more such runs pack onto together.
+        struct Piece {
+            size_t first = 0, last = 0;
+            float texel = 0.f;
+        };
+        struct Job {
+            std::vector<std::pair<size_t, size_t>> ranges;
+            float texel = 0.f;
+            int page_size = 0;
+        };
+        const auto area_of = [&mesh](const size_t first, const size_t last) {
+            double area = 0.;
+            for (size_t f = first; f < last; ++f) {
+                const auto& a = mesh.vertices[size_t(mesh.faces[f][0])];
+                const auto& b = mesh.vertices[size_t(mesh.faces[f][1])];
+                const auto& c = mesh.vertices[size_t(mesh.faces[f][2])];
+                const double u[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]};
+                const double v[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+                area += .5 * std::hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+            }
+            return area;
+        };
 
-        // The pieces come in the order of the splits, so neighbors in the list are neighbors in space.
-        std::vector<std::span<const std::pair<size_t, size_t>>> group_ranges;
-        for (size_t first = 0; first < ranges.size();) {
+        std::vector<Piece> pieces;
+        const size_t input_faces = mesh.faces.size();
+        // A reduced level keeps the photos' detail at twice the texel per level it sits above the finest.
+        const float texel_scale = std::exp2(float(level));
+        if (vertex_gsd.size() == mesh.vertices.size() && !mesh.faces.empty()) {
+            // Faces of one octave of photo detail run together, so that each octave packs apart from the others.
+            std::vector<int> octaves(mesh.faces.size());
+            std::map<int, size_t> counts, starts, next;
+            for (size_t f = 0; f < mesh.faces.size(); ++f) {
+                float gsd = INFINITY;
+                for (const auto vertex : mesh.faces[f])
+                    gsd = std::min(gsd, vertex_gsd[size_t(vertex)]);
+                octaves[f] = texel_octave(gsd, texel_size);
+                ++counts[octaves[f]];
+            }
+            size_t at = 0;
+            for (const auto& [octave, count] : counts) {
+                starts[octave] = at;
+                next[octave] = at;
+                at += count;
+            }
+            std::vector<std::array<int32_t, 3>> ordered(mesh.faces.size());
+            std::vector<float> ordered_errors(mesh.face_error.size());
+            for (size_t f = 0; f < mesh.faces.size(); ++f) {
+                const auto slot = next[octaves[f]]++;
+                ordered[slot] = mesh.faces[f];
+                if (!ordered_errors.empty())
+                    ordered_errors[slot] = mesh.face_error[f];
+            }
+            mesh.faces = std::move(ordered);
+            mesh.face_error = std::move(ordered_errors);
+            for (const auto& [octave, count] : counts) {
+                const size_t first = starts[octave], last = first + count;
+                const float texel = octave_texel(octave) * texel_scale;
+                const int side = page_side_for_texels(area_of(first, last) / (double(texel) * texel), max_page);
+                const float max_extent = kPieceShareOfPage * float(side) * texel;
+                for (const auto& [piece_first, piece_last] : split_mesh_range_into_pieces(mesh, first, last, piece_faces, max_extent, kUnwrapThreads))
+                    pieces.push_back({piece_first, piece_last, texel});
+            }
+        } else {
+            const int side = page_side_for_texels(area_of(0, mesh.faces.size()) / (double(texel_size) * texel_size), max_page);
+            const float max_extent = kPieceShareOfPage * float(side) * texel_size;
+            for (const auto& [first, last] : split_mesh_into_pieces(mesh, piece_faces, max_extent, kUnwrapThreads))
+                pieces.push_back({first, last, texel_size});
+        }
+
+        // The pieces come in the order of the splits, so neighbors in the list are neighbors in space, and pieces at
+        // one texel share pages.
+        std::vector<Job> jobs;
+        for (size_t first = 0; first < pieces.size();) {
             size_t last = first + 1;
-            while (last < ranges.size() && ranges[last].second - ranges[first].first <= group_faces)
+            while (last < pieces.size() && pieces[last].texel == pieces[first].texel && pieces[last].last - pieces[first].first <= group_faces)
                 ++last;
-            group_ranges.emplace_back(ranges.data() + first, last - first);
+            Job job;
+            job.texel = pieces[first].texel;
+            for (size_t p = first; p < last; ++p)
+                job.ranges.emplace_back(pieces[p].first, pieces[p].last);
+            job.page_size = page_side_for_texels(area_of(pieces[first].first, pieces[last - 1].last) / (double(job.texel) * job.texel), max_page);
+            jobs.push_back(std::move(job));
             first = last;
         }
-        std::vector<UnwrappedGroup> groups(group_ranges.size());
-        detail::parallel_for(groups.size(), kUnwrapThreads, [&](const size_t g) { groups[g] = unwrap_group(mesh, group_ranges[g], texel_size, page_size, stop); });
+        std::vector<UnwrappedGroup> groups(jobs.size());
+        detail::parallel_for(groups.size(), kUnwrapThreads, [&](const size_t g) { groups[g] = unwrap_group(mesh, jobs[g].ranges, jobs[g].texel, jobs[g].page_size, stop); });
 
         size_t vertex_count = 0, face_count = 0, charts = 0;
         double seconds_charts = 0., seconds_packing = 0.;
@@ -165,7 +270,10 @@ namespace lfs::training {
         uvs.reserve(vertex_count);
         faces.reserve(face_count);
         std::vector<size_t> page_first_face{0};
-        for (auto& group : groups) {
+        std::vector<int> page_sizes;
+        std::vector<float> page_texels;
+        for (size_t g = 0; g < groups.size(); ++g) {
+            auto& group = groups[g];
             const auto base = static_cast<int32_t>(vertices.size());
             for (const auto source : group.sources) {
                 uv_source.push_back(source);
@@ -180,11 +288,13 @@ namespace lfs::training {
                 for (const auto& face : page)
                     faces.push_back({base + face[0], base + face[1], base + face[2]});
                 page_first_face.push_back(faces.size());
+                page_sizes.push_back(jobs[g].page_size);
+                page_texels.push_back(jobs[g].texel);
             }
             group = {};
         }
         LOG_INFO("Mesh: {} faces in {} charts on {} pages from {} groups; {:.1f} s of charts, {:.1f} s of packing over all groups; {} faces without area left out", faces.size(), charts,
-                 page_first_face.size() - 1, groups.size(), seconds_charts, seconds_packing, mesh.faces.size() - faces.size());
+                 page_first_face.size() - 1, groups.size(), seconds_charts, seconds_packing, input_faces - faces.size());
         mesh.vertices = std::move(vertices);
         mesh.normals = std::move(normals);
         mesh.colors = std::move(colors);
@@ -192,7 +302,9 @@ namespace lfs::training {
         mesh.uvs = std::move(uvs);
         mesh.uv_source = std::move(uv_source);
         mesh.page_first_face = std::move(page_first_face);
-        mesh.page_size = page_size;
+        mesh.page_size = page_sizes.empty() ? max_page : *std::max_element(page_sizes.begin(), page_sizes.end());
+        mesh.page_sizes = std::move(page_sizes);
+        mesh.page_texels = std::move(page_texels);
         mesh.charts = charts;
     }
 
@@ -675,6 +787,309 @@ namespace lfs::training {
             if (state[at] != 1)
                 std::memcpy(&image[3 * at], mean, 3);
         return image;
+    }
+
+    void sharpen_mesh_page(std::vector<uint8_t>& rgb, const int page_size, const float amount) {
+        if (!(amount > 0.f) || page_size <= 0 || rgb.size() != size_t(page_size) * size_t(page_size) * 3)
+            return;
+        constexpr float kSigma = 1.5f;
+        constexpr int kRadius = 4;
+        constexpr int kTaps = 2 * kRadius + 1;
+        constexpr int kStrip = 64;
+        float kernel[kTaps];
+        float sum = 0.f;
+        for (int i = -kRadius; i <= kRadius; ++i) {
+            kernel[i + kRadius] = std::exp(-.5f * float(i * i) / (kSigma * kSigma));
+            sum += kernel[i + kRadius];
+        }
+        for (auto& weight : kernel)
+            weight /= sum;
+        const size_t side = size_t(page_size);
+        // Horizontal blurs of the rows a strip needs, so the blurred copy never has to exist for the whole page at once.
+        std::vector<float> rows(size_t(kStrip + 2 * kRadius) * side * 3);
+        for (size_t first = 0; first < side; first += kStrip) {
+            const size_t count = std::min<size_t>(kStrip, side - first);
+            for (size_t r = 0; r < count + 2 * size_t(kRadius); ++r) {
+                const size_t y = std::clamp<ptrdiff_t>(ptrdiff_t(first) + ptrdiff_t(r) - kRadius, 0, ptrdiff_t(side) - 1);
+                const uint8_t* line = rgb.data() + y * side * 3;
+                float* out = rows.data() + r * side * 3;
+                for (size_t x = 0; x < side; ++x)
+                    for (size_t c = 0; c < 3; ++c) {
+                        float acc = 0.f;
+                        for (int k = -kRadius; k <= kRadius; ++k) {
+                            const size_t sx = std::clamp<ptrdiff_t>(ptrdiff_t(x) + k, 0, ptrdiff_t(side) - 1);
+                            acc += kernel[k + kRadius] * float(line[sx * 3 + c]);
+                        }
+                        out[x * 3 + c] = acc;
+                    }
+            }
+            for (size_t r = 0; r < count; ++r) {
+                const uint8_t* original = rgb.data() + (first + r) * side * 3;
+                const float* blurred = rows.data() + (r + kRadius) * side * 3;
+                uint8_t* out = rgb.data() + (first + r) * side * 3;
+                for (size_t i = 0; i < side * 3; ++i)
+                    out[i] = static_cast<uint8_t>(std::clamp(std::lround(float(original[i]) + amount * (float(original[i]) - blurred[i])), 0l, 255l));
+            }
+        }
+    }
+
+    namespace {
+        constexpr int kLocalSeamBandTexels = 16;
+        constexpr float kLocalSeamCoreTexels = 1.f;
+        constexpr int kLocalSeamMaxIterations = 400;
+        constexpr float kLocalSeamTolerance = 1e-4f;
+        constexpr float kLocalSeamOverRelaxation = 1.8f;
+
+        struct LocalSeamTexel {
+            uint32_t texel = 0;   // into MeshTexels
+            uint32_t pixel = 0;
+            int32_t label = -1;
+            bool fixed = false;   // on the seam: delta is the mean of both sides, not an unknown
+            std::array<float, 3> delta{};
+        };
+
+        [[nodiscard]] std::array<float, 3> closest_point_on_segment(const std::array<float, 3>& point, const std::array<float, 3>& a, const std::array<float, 3>& b) {
+            const float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const float ap[3] = {point[0] - a[0], point[1] - a[1], point[2] - a[2]};
+            const float denominator = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            const float t = denominator > 0.f ? std::clamp((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / denominator, 0.f, 1.f) : 0.f;
+            return {a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]};
+        }
+
+        [[nodiscard]] float distance_squared(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+            const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+            return dx * dx + dy * dy + dz * dz;
+        }
+
+        // The UV of a point on a face, weighted the same way ColorLeveling::offset_at does.
+        [[nodiscard]] std::array<float, 2> face_uv_at(const SplatMesh& mesh, const uint32_t face, const std::array<float, 3>& position) {
+            const auto& corner = mesh.faces[face];
+            const auto& a = mesh.vertices[size_t(corner[0])];
+            const auto& b = mesh.vertices[size_t(corner[1])];
+            const auto& c = mesh.vertices[size_t(corner[2])];
+            const float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const float v[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            const float p[3] = {position[0] - a[0], position[1] - a[1], position[2] - a[2]};
+            const auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+            const float uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), pu = dot(p, u), pv = dot(p, v);
+            const float area = uu * vv - uv * uv;
+            const float wb = area > 0.f ? std::clamp((vv * pu - uv * pv) / area, 0.f, 1.f) : 0.f;
+            const float wc = area > 0.f ? std::clamp((uu * pv - uv * pu) / area, 0.f, 1.f - wb) : 0.f;
+            const float wa = 1.f - wb - wc;
+            const auto& ua = mesh.uvs[size_t(corner[0])];
+            const auto& ub = mesh.uvs[size_t(corner[1])];
+            const auto& uc = mesh.uvs[size_t(corner[2])];
+            return {wa * ua[0] + wb * ub[0] + wc * uc[0], wa * ua[1] + wb * ub[1] + wc * uc[1]};
+        }
+
+        // The page texel of `face` nearest to a UV, or -1. Texels are sorted by pixel, so a small window finds it.
+        [[nodiscard]] int64_t find_page_texel(const MeshTexels& texels, const int side, const float u, const float v, const uint32_t face, const int radius) {
+            const int cx = std::clamp(int(std::floor(u * float(side))), 0, side - 1);
+            const int cy = std::clamp(int(std::floor(v * float(side))), 0, side - 1);
+            int64_t best = -1;
+            int best_distance = std::numeric_limits<int>::max();
+            for (int dy = -radius; dy <= radius; ++dy) {
+                const int y = cy + dy;
+                if (y < 0 || y >= side)
+                    continue;
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    const int x = cx + dx;
+                    if (x < 0 || x >= side)
+                        continue;
+                    const uint32_t pixel = uint32_t(y) * uint32_t(side) + uint32_t(x);
+                    const auto it = std::lower_bound(texels.pixels.begin(), texels.pixels.end(), pixel);
+                    if (it == texels.pixels.end() || *it != pixel)
+                        continue;
+                    const size_t index = size_t(it - texels.pixels.begin());
+                    if (texels.faces[index] != face)
+                        continue;
+                    const int distance = dx * dx + dy * dy;
+                    if (distance < best_distance) {
+                        best_distance = distance;
+                        best = int64_t(index);
+                    }
+                }
+            }
+            return best;
+        }
+    }
+
+    SeamLevelingStats level_mesh_page_seams(const SplatMesh& mesh, const MeshTexels& texels, const std::span<const int32_t> face_views,
+                                            const size_t page, std::vector<float>& colors) {
+        SeamLevelingStats stats;
+        if (face_views.empty() || texels.pixels.empty() || mesh.page_first_face.size() < 2 ||
+            page + 1 >= mesh.page_first_face.size() || page >= mesh.page_texels.size())
+            return stats;
+        const size_t first = mesh.page_first_face[page], last = mesh.page_first_face[page + 1];
+        if (first >= last || last > face_views.size() || mesh.uvs.size() != mesh.vertices.size())
+            return stats;
+        const float texel = mesh.page_texels[page];
+        if (!(texel > 0.f))
+            return stats;
+        const float band_distance = texel * float(kLocalSeamBandTexels), core_distance = texel * kLocalSeamCoreTexels;
+
+        // The surface edges that join two faces of different views: OpenMVS's seam edges.
+        struct EdgeEntry {
+            uint64_t key;
+            uint32_t face;
+            uint8_t edge;
+        };
+        const auto source = [&](const int32_t vertex) {
+            return mesh.uv_source.empty() ? vertex : mesh.uv_source[size_t(vertex)];
+        };
+        std::vector<EdgeEntry> edges;
+        edges.reserve(3 * (last - first));
+        for (size_t f = first; f < last; ++f) {
+            const auto& corner = mesh.faces[f];
+            for (uint8_t e = 0; e < 3; ++e) {
+                const int32_t a = source(corner[e]), b = source(corner[(e + 1) % 3]);
+                const uint32_t low = uint32_t(std::min(a, b)), high = uint32_t(std::max(a, b));
+                edges.push_back({(uint64_t(low) << 32) | uint64_t(high), uint32_t(f), e});
+            }
+        }
+        std::sort(edges.begin(), edges.end(), [](const EdgeEntry& left, const EdgeEntry& right) {
+            return left.key != right.key ? left.key < right.key : left.face != right.face ? left.face < right.face : left.edge < right.edge;
+        });
+        struct OtherSide {
+            uint32_t face;
+            uint8_t edge;
+        };
+        std::unordered_map<uint64_t, OtherSide> seam;
+        std::vector<uint8_t> seam_mask(last - first, 0);
+        for (size_t i = 0; i < edges.size();) {
+            size_t end = i + 1;
+            while (end < edges.size() && edges[end].key == edges[i].key)
+                ++end;
+            for (size_t k = i; k + 1 < end; k += 2) {
+                const auto& a = edges[k];
+                const auto& b = edges[k + 1];
+                const int32_t la = face_views[a.face], lb = face_views[b.face];
+                if (a.face == b.face || la < 0 || lb < 0 || la == lb)
+                    continue;
+                seam.emplace(uint64_t(a.face) * 3 + a.edge, OtherSide{b.face, b.edge});
+                seam.emplace(uint64_t(b.face) * 3 + b.edge, OtherSide{a.face, a.edge});
+                seam_mask[size_t(a.face) - first] |= uint8_t(1u << a.edge);
+                seam_mask[size_t(b.face) - first] |= uint8_t(1u << b.edge);
+            }
+            i = end;
+        }
+        std::vector<EdgeEntry>().swap(edges);
+        if (seam.empty())
+            return stats;
+
+        const int side = mesh.page_side(page);
+        std::vector<LocalSeamTexel> band;
+        std::unordered_map<uint32_t, uint32_t> index;
+        for (size_t t = 0; t < texels.pixels.size(); ++t) {
+            const uint32_t face = texels.faces[t];
+            if (face < first || face >= last)
+                continue;
+            const int32_t label = face_views[face];
+            if (label < 0 || colors[3 * t] < 0.f)
+                continue;
+            const uint8_t mask = seam_mask[size_t(face) - first];
+            if (!mask)
+                continue;
+            const std::array<float, 3> point{texels.positions[3 * t], texels.positions[3 * t + 1], texels.positions[3 * t + 2]};
+            float best = std::numeric_limits<float>::max();
+            uint8_t best_edge = 0;
+            uint32_t other_face = 0;
+            for (uint8_t e = 0; e < 3; ++e) {
+                if (!(mask & (1u << e)))
+                    continue;
+                const auto it = seam.find(uint64_t(face) * 3 + e);
+                if (it == seam.end())
+                    continue;
+                const auto& corner = mesh.faces[face];
+                const auto& a = mesh.vertices[size_t(corner[e])];
+                const auto& b = mesh.vertices[size_t(corner[(e + 1) % 3])];
+                const float distance = distance_squared(point, closest_point_on_segment(point, a, b));
+                if (distance < best) {
+                    best = distance;
+                    best_edge = e;
+                    other_face = it->second.face;
+                }
+            }
+            if (best > band_distance * band_distance)
+                continue;
+            LocalSeamTexel texel_entry;
+            texel_entry.texel = uint32_t(t);
+            texel_entry.pixel = texels.pixels[t];
+            texel_entry.label = label;
+            if (best <= core_distance * core_distance) {
+                const auto& corner = mesh.faces[face];
+                const auto& a = mesh.vertices[size_t(corner[best_edge])];
+                const auto& b = mesh.vertices[size_t(corner[(best_edge + 1) % 3])];
+                const auto uv = face_uv_at(mesh, other_face, closest_point_on_segment(point, a, b));
+                const int64_t other = find_page_texel(texels, side, uv[0], uv[1], other_face, 4);
+                if (other < 0 || colors[3 * size_t(other)] < 0.f)
+                    continue;
+                texel_entry.fixed = true;
+                for (size_t c = 0; c < 3; ++c)
+                    texel_entry.delta[c] = .5f * (colors[3 * size_t(other) + c] - colors[3 * t + c]);
+                ++stats.seam_texels;
+            }
+            const uint32_t at = uint32_t(band.size());
+            if (!index.emplace(texel_entry.pixel, at).second)
+                continue;
+            band.push_back(texel_entry);
+        }
+
+        size_t unknowns = 0;
+        for (const auto& entry : band)
+            unknowns += entry.fixed ? 0 : 1;
+        stats.band_texels = unknowns;
+        if (unknowns > 0) {
+            std::vector<std::array<float, 3>> values(band.size());
+            for (size_t i = 0; i < band.size(); ++i)
+                values[i] = band[i].delta;
+            for (int iteration = 0; iteration < kLocalSeamMaxIterations; ++iteration) {
+                float change = 0.f;
+                for (int phase = 0; phase < 2; ++phase)
+                    for (size_t i = 0; i < band.size(); ++i) {
+                        const auto& entry = band[i];
+                        if (entry.fixed)
+                            continue;
+                        const int x = int(entry.pixel % uint32_t(side)), y = int(entry.pixel / uint32_t(side));
+                        if (((x + y) & 1) != phase)
+                            continue;
+                        const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
+                        std::array<float, 3> sum{};
+                        for (int n = 0; n < 4; ++n) {
+                            if (nx[n] < 0 || nx[n] >= side || ny[n] < 0 || ny[n] >= side)
+                                continue;
+                            const auto it = index.find(uint32_t(ny[n]) * uint32_t(side) + uint32_t(nx[n]));
+                            if (it == index.end())
+                                continue;
+                            const auto& neighbor = band[it->second];
+                            // The other side of the seam is its own band, so it is not a boundary for this one.
+                            if (neighbor.label != entry.label)
+                                continue;
+                            const auto& value = neighbor.fixed ? neighbor.delta : values[it->second];
+                            for (size_t c = 0; c < 3; ++c)
+                                sum[c] += value[c];
+                        }
+                        for (size_t c = 0; c < 3; ++c) {
+                            const float next = values[i][c] + kLocalSeamOverRelaxation * (.25f * sum[c] - values[i][c]);
+                            change = std::max(change, std::abs(next - values[i][c]));
+                            values[i][c] = next;
+                        }
+                    }
+                stats.iterations = iteration + 1;
+                if (change < kLocalSeamTolerance)
+                    break;
+            }
+            for (size_t i = 0; i < band.size(); ++i)
+                if (!band[i].fixed)
+                    band[i].delta = values[i];
+        }
+
+        for (const auto& entry : band)
+            for (size_t c = 0; c < 3; ++c) {
+                colors[3 * size_t(entry.texel) + c] = std::max(colors[3 * size_t(entry.texel) + c] + entry.delta[c], 0.f);
+                stats.max_delta = std::max(stats.max_delta, std::abs(entry.delta[c]));
+            }
+        return stats;
     }
 
     WeldedVertices weld_chart_seams(const SplatMesh& mesh) {

@@ -34,19 +34,29 @@ namespace lfs::training {
         std::vector<int32_t> uv_source; // per vertex, one number per point of the surface, whichever charts repeat it
         std::vector<size_t> page_first_face;
         std::vector<int> page_sizes;             // per page, when pages differ; else every page is page_size
+        std::vector<float> page_texels;          // per page, when the texels differ; else every page is the level's texel
         std::vector<float> face_error;           // how far each face may lie from the surface, when faces differ
-        std::vector<std::vector<uint8_t>> pages; // RGB, sRGB as in the photos
+        std::vector<std::vector<uint8_t>> pages; // JPEG 95 of the page's RGB, sRGB as in the photos, as the writers embed it
+        // Per face, 1 where the bake found no texel any photo colors. The writers skip them so a surface the
+        // photos never saw does not ship as the fallback gray. Empty when the drop switch is off.
+        std::vector<uint8_t> face_hidden;
         int page_size = 0;
         [[nodiscard]] int page_side(const size_t page) const { return page_sizes.empty() ? page_size : page_sizes[page]; }
         std::shared_ptr<struct TiledMesh> tiled; // with a texel size: the OSGB model to write, baked
 
         // What each stage found, for reports.
+        float voxel_size = 0.f; // as resolved when the settings asked for automatic
+        float truncation = 0.f;
         size_t views = 0;
         size_t blocks = 0;
         uint64_t band_voxels = 0;
         size_t raw_faces = 0;
         size_t holes_filled = 0;
         size_t faces_before_simplify = 0;
+        size_t faces_removed_degenerate = 0; // zero-area, repeated or non-manifold faces and the repeats of merged vertices
+        size_t faces_removed_spikes = 0;
+        size_t faces_removed_spurious = 0;    // outlier long-edge faces and oversized disconnected components
+        size_t vertices_split_non_manifold = 0;
         float simplify_result_error = 0.f;
         size_t components_kept = 0;
         size_t components_total = 0;
@@ -69,11 +79,14 @@ namespace lfs::training {
     // the surface with naive surface nets and colors it from the photos, taken back through the
     // model's trained appearance when there is one. Mesh is in model space.
     // Camera image sizes are changed while it runs and restored afterwards.
+    // scratch_dir, when given, holds the depth maps the fusion needs between the render and the
+    // integrate passes: one temp file there instead of several GB in RAM. Empty keeps them in RAM.
     [[nodiscard]] SplatMesh extract_splat_mesh(core::SplatData& model,
                                                std::span<core::Camera* const> cameras,
                                                const core::SplatMeshSettings& settings,
                                                std::stop_token stop = {}, const core::ProgressCallback& progress = {},
-                                               const PPISP* appearance = nullptr);
+                                               const PPISP* appearance = nullptr,
+                                               const std::filesystem::path& scratch_dir = {});
 
     // Sorted sparse voxel keys (21 bits per axis, gsplat_lfs::kTsdfKeyOffset) and their TSDF
     // values. Fills vertices and faces with outward-facing triangles.
@@ -81,28 +94,57 @@ namespace lfs::training {
                       float max_step = 1.5f);
     // Removes connected components with fewer faces and the vertices they leave unused.
     void remove_small_mesh_components(SplatMesh& mesh, int min_faces);
-    // Closes open boundaries with a rim shorter than max_perimeter scene units, by a fan around a
-    // new center vertex. Runs before normals and colors exist. Returns how many it closed.
-    size_t fill_small_mesh_holes(SplatMesh& mesh, float max_perimeter);
+    // Closes open boundaries. A rim shorter than max_perimeter scene units gets a fan around a new
+    // centre vertex. When ear_cut_edges > 0 a rim with fewer boundary edges than that is instead
+    // filled with the ear clipping OpenMVS uses (VCG's SelfIntersectionEar), which keeps the rim
+    // vertices and leaves concave rims intact. Returns how many loops it closed.
+    size_t fill_small_mesh_holes(SplatMesh& mesh, float max_perimeter, int ear_cut_edges = 0, float max_edge = 0.f);
+    // Drops zero-area and repeated faces, merges vertices that share a position, drops faces that
+    // share an edge with more than one other face and splits vertices whose faces form more than one
+    // fan. Keeps vertices, normals and colors in step and drops the vertices it leaves unused.
+    // Returns how many faces it dropped.
+    size_t clean_mesh_topology(SplatMesh& mesh);
+    // Drops vertices that hang off a single face, until none are left, with the faces they empty.
+    // Returns how many faces it dropped.
+    size_t remove_mesh_spikes(SplatMesh& mesh);
+    // OpenMVS's adaptive outlier pass, split in two: drop faces with any edge longer than the 95th
+    // percentile edge times edge_factor, then drop connected components whose bounding-box diagonal
+    // is shorter than the 55th percentile edge times component_factor. A factor of 0 disables its
+    // phase.
+    size_t remove_spurious_components(SplatMesh& mesh, float edge_factor, float component_factor);
     // Area-weighted vertex normals and the mesh area.
     void compute_splat_mesh_normals(SplatMesh& mesh);
+    // Removes the jitter a sparse point cloud leaves in the triangles: valence-improving edge flips,
+    // then a tangential (Botsch-Kobbelt) 1-ring relaxation, both only where the surface is nearly flat.
+    // Returns how many vertices it moved.
+    size_t improve_splat_mesh_quality(SplatMesh& mesh, int iters, int thread_limit);
     // Reduces faces while the surface stays within about max_error scene units, moving the kept
     // vertices to fit and blending their colors. Larger color_weight keeps more faces where the
     // color changes; it is not a distance, and 0 ignores color and leaves kept vertices with their
-    // own colors. Refreshes normals and area. Works in pieces of at most piece_faces and of a size
-    // the simplifier's precision can resolve max_error in, keeping the vertices that pieces share.
-    void simplify_splat_mesh(SplatMesh& mesh, float max_error, float color_weight, size_t piece_faces = 3'000'000);
+    // own colors. Refreshes normals and area. Works in pieces of at most piece_faces and of a size the
+    // simplifier's precision can resolve max_error in, keeping the vertices that pieces share.
+    // seam_thinning then collapses the seam those shared vertices form, which would otherwise keep the
+    // density of the fused mesh next to a surface that lost most of its faces.
+    void simplify_splat_mesh(SplatMesh& mesh, float max_error, float color_weight, size_t piece_faces = 3'000'000,
+                             bool seam_thinning = true);
 
     // Orders mesh.faces so that each returned range is a compact piece of space of at most max_faces faces
     // and max_extent scene units along each axis.
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> split_mesh_into_pieces(SplatMesh& mesh, size_t max_faces, float max_extent, int threads);
+    // The same, over a run of mesh.faces: the other faces stay where they are.
+    [[nodiscard]] std::vector<std::pair<size_t, size_t>> split_mesh_range_into_pieces(SplatMesh& mesh, size_t first, size_t last, size_t max_faces, float max_extent, int threads);
 
-    // Gives the mesh charts packed onto pages of page_size texels of texel_size scene units each, repeating the
-    // vertices on chart seams and dropping faces without area. Works on pieces no chart of which can outgrow a page,
-    // of at most piece_faces. Neighboring pieces of up to group_faces in all share pages, packed apart from the others:
-    // packing runs on one thread and slows with the charts and pages it holds, and took over 50 minutes on an outdoor
-    // scene as one group. Each group's last page is partly empty. Sets uvs, page_first_face, page_size and charts.
-    void unwrap_splat_mesh(SplatMesh& mesh, float texel_size, int page_size, std::stop_token stop = {}, size_t piece_faces = 40'000, size_t group_faces = 1'000'000);
+    // Gives the mesh charts packed onto pages of texel_size scene units per texel, repeating the vertices on chart
+    // seams and dropping faces without area. No page is larger than max_page texels along a side. Works on pieces no
+    // chart of which can outgrow a page, of at most piece_faces. Neighboring pieces of up to group_faces in all share
+    // pages, packed apart from the others: packing runs on one thread and slows with the charts and pages it holds, and
+    // took over 50 minutes on an outdoor scene as one group. Each group's last page is partly empty.
+    // vertex_gsd, when given, is per vertex of mesh what one photo pixel covers there. The faces then fall into half
+    // octaves of that detail, and each octave unwraps at its own texel, rounded down it: a small sign keeps the photos'
+    // pixels while the far ground around it pays for no more. level doubles that texel, so a reduced level carries a
+    // coarser copy of the same detail. Sets uvs, page_first_face, page_size, page_sizes, page_texels and charts.
+    void unwrap_splat_mesh(SplatMesh& mesh, float texel_size, int max_page, std::stop_token stop = {}, size_t piece_faces = 40'000,
+                           size_t group_faces = 1'000'000, std::span<const float> vertex_gsd = {}, int level = 0);
 
     // The texels of a page that faces cover, and those within reach of a bilinear sample of them.
     struct MeshTexels {
@@ -150,6 +192,23 @@ namespace lfs::training {
     // of the page filled outward from the charts, so that filtering and compression reach no background.
     [[nodiscard]] std::vector<uint8_t> compose_mesh_page(const MeshTexels& texels, const std::vector<float>& colors, int page_size);
 
+    // Unsharp mask on a composed page: out = in + amount * (in - gaussian(in, sigma 1.5)). amount 0 leaves it untouched.
+    void sharpen_mesh_page(std::vector<uint8_t>& rgb, int page_size, float amount);
+
+    // OpenMVS's local seam leveling, in page space: along every seam between two view labels the border takes the mean
+    // of both sides, and the correction is diffused over a band of 16 texels on each side. It runs after the global
+    // leveling, so a page's colors already carry its offsets.
+    // colors: 3 per texel, 0 to 1, negative where unobserved; adjusted in place.
+    struct SeamLevelingStats {
+        size_t seam_texels = 0; // border texels that took the mean
+        size_t band_texels = 0; // texels the correction was diffused into
+        int iterations = 0;
+        float max_delta = 0.f;
+    };
+    [[nodiscard]] SeamLevelingStats level_mesh_page_seams(const SplatMesh& mesh, const MeshTexels& texels,
+                                                          std::span<const int32_t> face_views, size_t page,
+                                                          std::vector<float>& colors);
+
     // Undoes the repetition of vertices along chart seams: which merged vertex each vertex is, and one original of each
     // merged vertex. Geometry stays connected across seams, so a viewer that computes its own normals shades it whole.
     struct WeldedVertices {
@@ -160,6 +219,9 @@ namespace lfs::training {
 
     // The surface alone, connected across chart seams: the same geometry with a texture as without.
     void write_splat_mesh_ply(const SplatMesh& mesh, const std::filesystem::path& path);
+    // The surface as a self-contained glTF binary, y up. With pages, each becomes a primitive with its UVs and
+    // an embedded JPEG; without, the vertex colors are written and converted to linear, as glTF expects.
+    void write_splat_mesh_glb(const SplatMesh& mesh, const std::filesystem::path& path);
 
     // One level of detail of one tile: a span of the vertices and pages of TiledMesh::combined.
     struct TileLevel {
@@ -179,7 +241,9 @@ namespace lfs::training {
     // Splits the mesh into tiles of at most tile_faces, whose charts fit a page of max_page, and reduces each to up to
     // max_levels of detail: each allows 4 times the surface deviation of the last and doubles the texel. Vertices that tiles
     // share stay put on every level, so no cracks open between tiles. Reorders base.faces. Unwraps every level; baking remains.
-    [[nodiscard]] TiledMesh build_tiled_mesh(SplatMesh& base, float texel_size, int max_page, int max_levels, float finest_error, std::stop_token stop = {}, size_t tile_faces = 150'000);
+    // vertex_gsd, when given, is per vertex of base what one photo pixel covers there: a tile's texel then follows the
+    // tenth of its vertices the photos hold the sharpest, clamped, instead of the size asked for.
+    [[nodiscard]] TiledMesh build_tiled_mesh(SplatMesh& base, float texel_size, int max_page, int max_levels, float finest_error, std::stop_token stop = {}, size_t tile_faces = 150'000, std::span<const float> vertex_gsd = {});
     // Writes a model DasViewer opens: folder/metadata.xml and folder/Data/<tile>/<tile>.osgb, the coarsest level of a tile, with
     // the next finer one paged in as the tile fills the screen.
     // A mesh from a PLY file, binary or text; polygons become fans. To bake a mesh made earlier or edited elsewhere.

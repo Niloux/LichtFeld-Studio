@@ -440,6 +440,13 @@ namespace lfs::core {
             int init_num_pts = 100'000; // Number of random points to initialize
             float init_extent = 3.0f;   // Extent of random point cloud
 
+            // When a dataset holds both points3D.ply and points3D.bin, treat the PLY
+            // as a dense (LAS-derived) cloud and the BIN as the COLMAP sparse cloud,
+            // then merge them at load time: keep every sparse point and add one dense
+            // point per voxel the sparse cloud leaves empty. Off keeps PLY > BIN.
+            bool init_mix_with_sparse = false;
+            float init_mix_voxel_size = 0.2f;  // metres
+
             // Mesh2Splat raster resolution when the init file is a mesh
             int init_mesh_resolution = Mesh2SplatOptions{}.resolution_target;
 

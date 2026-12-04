@@ -28,6 +28,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/normal_bilateral_grid.cu
     kernels/ppisp.cu
     kernels/pruning_kernels.cu
+    kernels/adaptive_sample.cu
     kernels/mcmc_kernels.cu
     kernels/mrnf_kernels.cu
     kernels/mrnf_growth_kernels.cu
@@ -145,9 +146,11 @@ set(TRAINING_NEW_SOURCES
         training_snapshot_service.cpp
         progress.cpp
         splat_mesh.cpp
+        delaunay/Delaunay3D.cpp
         splat_mesh_texture.cpp
         splat_mesh_tiles.cpp
         splat_mesh_osgb.cpp
+        splat_mesh_glb.cpp
         ${CMAKE_SOURCE_DIR}/external/xatlas/xatlas.cpp
         training_cropbox_mask.cpp
         trainer.cpp

@@ -22,19 +22,72 @@
           <button class="btn btn--secondary ep-small-btn" data-attrif-disabled="mesh_active" data-event-click="mesh_choose_file">@tr:mesh.choose_file</button>
         </div>
       </div>
+      <div data-if="!mesh_use_file" class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.surface_method">
+        <span class="setting-row__label-col">@tr:mesh.surface_method</span>
+        <div class="setting-row__control-col setting-row__control-col--fill">
+          <select data-value="mesh_surface_method">
+            <option value="0">@tr:mesh.surface.uniform</option>
+            <option value="1">@tr:mesh.surface.adaptive</option>
+          </select>
+        </div>
+      </div>
       <div id="mesh-shared-fields"></div>
       <div id="mesh-fields" data-if="!mesh_use_file"></div>
+      <div data-if="!mesh_use_file" class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.simplify_seam_thinning">
+        <span class="setting-row__label-col">@tr:mesh.simplify_seam_thinning</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_seam_thinning" /></label>
+      </div>
+      <div data-if="!mesh_use_file" class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.reproject_vertex_colors">
+        <span class="setting-row__label-col">@tr:mesh.reproject_vertex_colors</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_reproject_vertex_colors" /></label>
+      </div>
     </div>
     <div class="separator"></div>
 
     <div class="ep-section">
       <span class="ep-section-title text-accent">@tr:mesh.section_texture</span>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.bake_texture">
+        <span class="setting-row__label-col">@tr:mesh.bake_texture</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_bake_texture" /></label>
+      </div>
+      <div data-if="mesh_bake_texture">
       <div id="mesh-texture-fields"></div>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.texture_local_seam_leveling">
+        <span class="setting-row__label-col">@tr:mesh.texture_local_seam_leveling</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_local_seam_leveling" /></label>
+      </div>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.texture_own_pixel_sampling">
+        <span class="setting-row__label-col">@tr:mesh.texture_own_pixel_sampling</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_own_pixel_sampling" /></label>
+      </div>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.texture_cross_view_color">
+        <span class="setting-row__label-col">@tr:mesh.texture_cross_view_color</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_cross_view_color" /></label>
+      </div>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.drop_unobserved_faces">
+        <span class="setting-row__label-col">@tr:mesh.drop_unobserved_faces</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="mesh_drop_unobserved_faces" /></label>
+      </div>
+      </div>
     </div>
     <div class="separator"></div>
 
-    <div data-if="mesh_notice == ''" class="text-muted">{{mesh_output}}</div>
-    <div data-if="mesh_notice != ''" class="text-error">{{mesh_notice}}</div>
+    <div class="ep-section">
+      <span class="ep-section-title text-accent">@tr:mesh.section_output</span>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh.output_format">
+        <span class="setting-row__label-col">@tr:mesh.output_format</span>
+        <div class="setting-row__control-col setting-row__control-col--fill">
+          <select data-value="mesh_output_format">
+            <option value="0">@tr:mesh.format.ply</option>
+            <option value="1">@tr:mesh.format.glb</option>
+            <option value="2">@tr:mesh.format.ply_glb</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="separator"></div>
+
+    <div class="text-muted">{{mesh_output}}</div>
     <div data-if="mesh_active">
       <progress max="1" data-attr-value="mesh_progress" />
       <span>{{mesh_status}}</span>

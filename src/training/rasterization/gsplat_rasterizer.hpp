@@ -31,7 +31,10 @@ namespace lfs::training {
         ED = 2,     // Expected depth
         RGB_D = 3,  // RGB + depth
         RGB_ED = 4, // RGB + expected depth
-        RGB_D_N = 5 // RGB + accumulated depth + camera-space normals + accumulated squared depth
+        RGB_D_N = 5, // RGB + accumulated depth + camera-space normals + accumulated squared depth
+        // Occupancy line per pixel: channel 0 is the coverage an opacity profile reaches the given
+        // level at, channels 1 and 2 are the line c0, c1 whose square gives that profile at a depth.
+        BAND = 6
     };
 
     // Forward pass context - holds raw pointers needed for backward (arena allocated)

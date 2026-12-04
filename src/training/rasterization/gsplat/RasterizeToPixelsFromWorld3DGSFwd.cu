@@ -16,6 +16,16 @@ namespace gsplat_lfs {
 
     namespace cg = cooperative_groups;
 
+    // The occupancy-line mode (channel count 6). A fragment's share of the band is the part of the
+    // middle half of the light a ray loses that falls in this fragment, so the line only sees the
+    // first surface: past a depth gap the ray belongs to another surface and the band stops.
+    constexpr float kBandHi = 0.75f, kBandLo = 0.25f;
+    constexpr float kBandSurfaceAlpha = 0.5f, kBandSurfaceGap = 1.02f;
+
+    __device__ __forceinline__ float band_share(const float T, const float alpha) {
+        return fmaxf(fminf(T, kBandHi) - fmaxf(T * (1.0f - alpha), kBandLo), 0.0f);
+    }
+
     ////////////////////////////////////////////////////////////////
     // Forward Kernel
     ////////////////////////////////////////////////////////////////
@@ -110,10 +120,11 @@ namespace gsplat_lfs {
         const vec3 ray_o = ray.ray_org;
         const float depth_scale =
             (camera_model_type == CameraModelType::PINHOLE) ? ray.cam_ray_z : 1.0f;
-        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
+        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8 || CDIM == 6);
         constexpr uint32_t kDepthChannel = (CDIM == 1) ? 0u : 3u;
         constexpr bool kHasDepthSq = (CDIM == 8);
         constexpr uint32_t kDepthSqChannel = 7u;
+        constexpr bool kBandMode = (CDIM == 6);
 
         // return if out of bounds
         // keep not rasterizing threads around for reading data
@@ -170,6 +181,10 @@ namespace gsplat_lfs {
         uint32_t cur_idx = 0;
         float median = 0.0f;
         int32_t median_id = -1;
+        // Band sums of the occupancy mode: share, share * depth, share * depth^2 around z0, the last
+        // banded entry depth, and the transmittance where the first surface ended (negative: still open).
+        float band_sw = 0.0f, band_sz = 0.0f, band_szz = 0.0f, band_z0 = 0.0f, band_zlast = 0.0f;
+        float band_Tstop = -1.0f;
         float median_delta = 0.0f;
         float prev_depth = 0.0f;
         bool has_prev_splat = false;
@@ -227,7 +242,7 @@ namespace gsplat_lfs {
                     rgbs_batch[tr * 4u + 1] = c.y;
                     rgbs_batch[tr * 4u + 2] = c.z;
                     rgbs_batch[tr * 4u + 3] = c.w;
-                } else {
+                } else if constexpr (!kBandMode) {
 #pragma unroll
                     for (uint32_t k = 0; k < CDIM; ++k) {
                         rgbs_batch[tr * CDIM + k] = colors[vid * CDIM + k];
@@ -251,8 +266,8 @@ namespace gsplat_lfs {
                 vec3 gcrod;
                 float power;
                 float depth = 0.0f;
+                float inv_grd_len = 0.0f;
                 if constexpr (kHasRayDepth) {
-                    float inv_grd_len = 0.0f;
                     float t_hit = 0.0f;
                     ray_gaussian_eval(gro, iscl_rot * ray_d, depth_scale,
                                       grd_n, gcrod, inv_grd_len, t_hit, depth, power);
@@ -289,7 +304,28 @@ namespace gsplat_lfs {
                 }
 
                 const float vis = alpha * T;
-                if constexpr (CDIM == 3) {
+                if constexpr (kBandMode) {
+                    // Where the ray enters this Gaussian, one sigma before its peak: the reference
+                    // fits the band to where the surface starts, not to the peak depth.
+                    const float zb = fmaxf(depth - inv_grd_len * depth_scale, 1e-6f);
+                    // The first surface ends where, after the ray has already lost half its light, a
+                    // fragment sits across a depth gap: everything past it is another surface.
+                    if (band_Tstop < 0.0f && band_sw > 0.0f && 1.0f - T >= kBandSurfaceAlpha &&
+                        zb > band_zlast * kBandSurfaceGap)
+                        band_Tstop = T;
+                    if (band_Tstop < 0.0f) {
+                        const float share = band_share(T, alpha);
+                        if (share > 0.0f) {
+                            if (band_sw == 0.0f)
+                                band_z0 = zb;
+                            const float d = zb - band_z0;
+                            band_sw += share;
+                            band_sz += share * d;
+                            band_szz += share * d * d;
+                        }
+                        band_zlast = zb;
+                    }
+                } else if constexpr (CDIM == 3) {
                     const float3 c = load_float3(&rgbs_batch[t * 3u]);
                     pix_out[0] += c.x * vis;
                     pix_out[1] += c.y * vis;
@@ -320,6 +356,28 @@ namespace gsplat_lfs {
         }
 
         if (inside) {
+            if constexpr (kBandMode) {
+                // The line through the band's mean depth, with the slope its spread gives; it stops at
+                // the transmittance where the first surface ended.
+                const float T_end = band_Tstop < 0.0f ? T : band_Tstop;
+                float c0 = 0.0f, c1 = 0.0f;
+                if (band_sw > 0.0f) {
+                    const float ds = band_sz / band_sw;
+                    const float zs = band_z0 + ds;
+                    const float range = sqrtf(12.0f * fmaxf(band_szz / band_sw - ds * ds, 0.0f));
+                    const float end = fmaxf(T_end, kBandLo);
+                    const float dv = sqrtf(-__logf(end)) - sqrtf(-__logf(kBandHi));
+                    c1 = fminf(dv / fmaxf(range, 1e-12f), 1000.0f / fmaxf(zs, 1e-6f));
+                    c0 = sqrtf(-__logf(0.5f * (kBandHi + end))) - c1 * zs;
+                }
+                const float coverage = 1.0f - T_end;
+                render_alphas[pix_id] = coverage;
+                render_colors[chw_pix(0, pix_id, image_height, image_width)] = coverage;
+                render_colors[chw_pix(1, pix_id, image_height, image_width)] = c0;
+                render_colors[chw_pix(2, pix_id, image_height, image_width)] = c1;
+                last_ids[pix_id] = static_cast<int32_t>(cur_idx);
+                return;
+            }
             // Here T is the transmittance AFTER the last gaussian in this pixel.
             // We (should) store double precision as T would be used in backward
             // pass and it can be very small and causing large diff in gradients
@@ -928,7 +986,7 @@ namespace gsplat_lfs {
         };
 
         auto dispatch = [&]<bool kBatched, bool kMipFilter>() {
-            if constexpr (CDIM <= 8) {
+            if constexpr (CDIM <= 8 && CDIM != 6) {
                 if (use_micro_forward() && footprint.valid() && tile_size % kMicroSub == 0) {
                     const uint32_t subs = tile_size / kMicroSub;
                     const dim3 micro_grid =
@@ -1032,6 +1090,7 @@ namespace gsplat_lfs {
     __INS__(3)
     __INS__(4)
     __INS__(5)
+    __INS__(6)
     __INS__(8)
     __INS__(9)
     __INS__(16)

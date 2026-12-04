@@ -1416,7 +1416,8 @@ namespace lfs::app {
                 const bool trained = params->resume_project || params->resume_checkpoint;
                 const auto mesh = training::extract_splat_mesh(trainer->get_strategy_mutable().get_model(), cameras, *params->mesh_settings,
                                                                run.stop_token(), std::bind_front(&TerminalProgressBar::report, &bar),
-                                                               trained && trainer->hasPPISP() ? trainer->getPPISP() : nullptr);
+                                                               trained && trainer->hasPPISP() ? trainer->getPPISP() : nullptr,
+                                                               params->mesh_output.parent_path());
                 core::native_fs::create_directories(params->mesh_output.parent_path());
                 training::write_splat_mesh_ply(mesh, params->mesh_output);
                 if (mesh.tiled) {
@@ -1427,7 +1428,7 @@ namespace lfs::app {
                 }
                 bar.complete();
                 const auto& settings = *params->mesh_settings;
-                const nlohmann::json report{{"voxel_size", settings.voxel_size}, {"truncation", settings.band()},
+                const nlohmann::json report{{"voxel_size", mesh.voxel_size}, {"truncation", mesh.truncation},
                                             {"fill_hole_perimeter", settings.fill_hole_perimeter}, {"holes_filled", mesh.holes_filled},
                                             {"full_weight_range", settings.full_weight_range}, {"views", mesh.views}, {"blocks", mesh.blocks},
                                             {"band_voxels", mesh.band_voxels}, {"raw_faces", mesh.raw_faces}, {"vertices", mesh.vertices.size()},

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "TsdfFusion.h"
 #include "Cameras.cuh"
+#include "ViewProject.h"
 #include "core/cuda_error.hpp"
 #include "core/tensor/internal/cub_workspace.hpp"
 #include <cub/device/device_radix_sort.cuh>
@@ -9,106 +10,17 @@
 
 namespace gsplat_lfs {
     namespace {
-        constexpr float kMinRange = 0.05f;
         constexpr uint32_t kThreads = 256;
         constexpr uint32_t kVerticesPerThread = 64;
-        // Rolling shutter iterates from the poses of the frame's two ends; a point just outside
-        // the frame at either end can still land inside it.
-        constexpr float kReadoutMargin = 0.1f;
         constexpr uint32_t kNoBlock = ~uint32_t{0};
         // Keep a view that sees a vertex at all from dropping to nothing, and depth noise on a
         // very close view from taking over.
         constexpr float kColorMinDistance = 0.5f;
-
-        // Calls body once with this view's camera model.
-        template <class Body>
-        __device__ __forceinline__ void with_model(const TsdfView& v, Body&& body) {
-            if (v.model == CameraModelType::FISHEYE) {
-                OpenCVFisheyeCameraModel<>::Parameters p = {};
-                p.resolution = {v.width, v.height};
-                p.shutter_type = v.shutter;
-                p.principal_point = {v.cx, v.cy};
-                p.focal_length = {v.fx, v.fy};
-                p.radial_coeffs = {v.radial[0], v.radial[1], v.radial[2], v.radial[3]};
-                const OpenCVFisheyeCameraModel<> model(p);
-                body(model);
-            } else if (v.model == CameraModelType::THIN_PRISM_FISHEYE) {
-                ThinPrismFisheyeCameraModel<>::Parameters p = {};
-                p.resolution = {v.width, v.height};
-                p.shutter_type = v.shutter;
-                p.principal_point = {v.cx, v.cy};
-                p.focal_length = {v.fx, v.fy};
-                p.radial_coeffs = {v.radial[0], v.radial[1], v.radial[2], v.radial[3]};
-                p.thin_prism_coeffs = {v.thin_prism[0], v.thin_prism[1], v.thin_prism[2], v.thin_prism[3]};
-                const ThinPrismFisheyeCameraModel<> model(p);
-                body(model);
-            } else if (v.model == CameraModelType::EQUIRECTANGULAR) {
-                EquirectangularCameraModel::Parameters p = {};
-                p.resolution = {v.width, v.height};
-                p.shutter_type = ShutterType::GLOBAL;
-                const EquirectangularCameraModel model(p);
-                body(model);
-            } else if (v.has_distortion) {
-                OpenCVPinholeCameraModel<>::Parameters p = {};
-                p.resolution = {v.width, v.height};
-                p.shutter_type = v.shutter;
-                p.principal_point = {v.cx, v.cy};
-                p.focal_length = {v.fx, v.fy};
-                p.radial_coeffs = {v.radial[0], v.radial[1], v.radial[2], v.radial[3], v.radial[4], v.radial[5]};
-                p.tangential_coeffs = {v.tangential[0], v.tangential[1]};
-                p.thin_prism_coeffs = {v.thin_prism[0], v.thin_prism[1], v.thin_prism[2], v.thin_prism[3]};
-                const OpenCVPinholeCameraModel<> model(p);
-                body(model);
-            } else {
-                PerfectPinholeCameraModel::Parameters p = {};
-                p.resolution = {v.width, v.height};
-                p.shutter_type = v.shutter;
-                p.principal_point = {v.cx, v.cy};
-                p.focal_length = {v.fx, v.fy};
-                const PerfectPinholeCameraModel model(p);
-                body(model);
-            }
-        }
-
-        struct Pixel {
-            uint32_t x = 0;
-            uint32_t y = 0;
-            float u = 0.f; // where in the image, with pixel x spanning [x, x + 1)
-            float v = 0.f;
-            float range = 0.f;
-            bool valid = false;
-        };
-
-        // The range is what the depth channel holds: camera z for pinhole, else distance.
-        template <class Model>
-        __device__ __forceinline__ Pixel project(const Model& model, const TsdfView& v, const RollingShutterParameters& readout,
-                                                 const glm::fvec3& world) {
-            const float* m = v.viewmat;
-            const glm::fvec3 p(m[0] * world.x + m[1] * world.y + m[2] * world.z + m[3],
-                               m[4] * world.x + m[5] * world.y + m[6] * world.z + m[7],
-                               m[8] * world.x + m[9] * world.y + m[10] * world.z + m[11]);
-            Pixel out;
-            out.range = v.model == CameraModelType::PINHOLE ? p.z : glm::length(p);
-            if (!(out.range > kMinRange))
-                return out;
-            const auto image = model.template world_point_to_image_point_shutter_pose<>(world, readout, kReadoutMargin);
-            if (!image.valid_flag)
-                return out;
-            const float u = floorf(image.imagePoint.x), w = floorf(image.imagePoint.y);
-            if (u < 0.f || w < 0.f || u >= static_cast<float>(v.width) || w >= static_cast<float>(v.height))
-                return out;
-            out.u = image.imagePoint.x;
-            out.v = image.imagePoint.y;
-            out.x = static_cast<uint32_t>(u);
-            out.y = static_cast<uint32_t>(w);
-            out.valid = true;
-            return out;
-        }
-
-        __device__ __forceinline__ RollingShutterParameters readout_of(const TsdfView& v) {
-            return v.shutter == ShutterType::GLOBAL ? RollingShutterParameters(v.viewmat, nullptr)
-                                                    : RollingShutterParameters(v.readout0, v.readout1);
-        }
+        // How far past a surface a depth may lie and still be taken for it, as a multiple of the
+        // depth band. A depth in front is an occluder and says nothing about the surface; a depth
+        // behind is the mesh and the splats disagreeing about where the surface is, and the photo
+        // still holds its color. The multiple keeps a hole in the splats from taking the background.
+        constexpr float kBehindTolerance = 2.f;
 
         __device__ __forceinline__ uint64_t encode_key(const int x, const int y, const int z) {
             return static_cast<uint64_t>(x + kTsdfKeyOffset) |
@@ -131,19 +43,55 @@ namespace gsplat_lfs {
             return ratio * ratio;
         }
 
-        __global__ void touch_kernel(const float* depth, const float* rays, const TsdfView view, const TsdfGrid grid, uint64_t* keys) {
-            const uint32_t half_w = (view.width + 1) / 2, half_h = (view.height + 1) / 2;
-            const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-            if (i >= half_w * half_h)
+        // How far a depth sample speaks for. Where neighbouring pixels differ in depth by more than
+        // the band, the samples are further apart than the band is wide and the voxels between them
+        // are never touched: the hole. The neighbour difference is that spacing, so the band follows
+        // it. Pixels without a surface say nothing about it and are skipped.
+        __device__ __forceinline__ float band_at(const TsdfGrid& grid, const float* depth, const uint32_t pixel,
+                                                 const uint32_t width, const uint32_t height, const float range) {
+            if (grid.trunc_gradient <= 0.f || !(range > 0.f))
+                return grid.trunc;
+            const uint32_t x = pixel % width, y = pixel / width;
+            float step = 0.f;
+            const auto keep = [&](const uint32_t at) {
+                const float d = depth[at];
+                if (d > 0.f)
+                    step = fmaxf(step, fabsf(d - range));
+            };
+            if (x + 1 < width)
+                keep(pixel + 1);
+            if (x > 0)
+                keep(pixel - 1);
+            if (y + 1 < height)
+                keep(pixel + width);
+            if (y > 0)
+                keep(pixel - width);
+            const float band = fmaxf(grid.trunc, grid.trunc_gradient * step);
+            return grid.trunc_cap > 0.f ? fminf(band, grid.trunc_cap) : band;
+        }
+
+        __global__ void touch_kernel(const float* depth, const float* rays, const TsdfView view, const TsdfGrid grid,
+                                     const uint32_t reach, const uint64_t first_sample, const uint64_t sample_count,
+                                     uint64_t* keys) {
+            const uint32_t half_w = (view.width + 1) / 2;
+            const uint64_t local = blockIdx.x * blockDim.x + threadIdx.x;
+            if (local >= sample_count)
                 return;
+            const uint64_t i = first_sample + local;
             const uint32_t pixel = (i / half_w) * 2 * view.width + (i % half_w) * 2;
             const float d = depth[pixel];
             const float* m = view.viewmat;
             const float block_size = grid.voxel * static_cast<float>(grid.block);
-            for (int k = 0; k < 3; ++k) {
+            // Every block across the band, not only its ends: a band wider than a block would leave
+            // the blocks between the ends untouched.
+            const float band = band_at(grid, depth, pixel, view.width, view.height, d);
+            const float stride_along = fminf(block_size, band);
+            const int span = static_cast<int>(ceilf(band / stride_along));
+            const uint32_t out_stride = 2 * reach + 1;
+            for (int k = -static_cast<int>(reach); k <= static_cast<int>(reach); ++k) {
                 uint64_t key = kTsdfNoKey;
-                if (d > 0.f && (grid.max_range <= 0.f || d <= grid.max_range)) {
-                    const float along = d + static_cast<float>(k - 1) * grid.trunc;
+                if (abs(k) <= span && d > 0.f && (grid.max_range <= 0.f || d <= grid.max_range)) {
+                    const float along = d + static_cast<float>(k) * stride_along;
                     const float px = rays[3 * pixel] * along - m[3];
                     const float py = rays[3 * pixel + 1] * along - m[7];
                     const float pz = rays[3 * pixel + 2] * along - m[11];
@@ -156,7 +104,7 @@ namespace gsplat_lfs {
                                          static_cast<int>(floorf(wz / block_size)));
                     }
                 }
-                keys[3 * static_cast<uint64_t>(i) + k] = key;
+                keys[local * out_stride + static_cast<uint32_t>(k + static_cast<int>(reach))] = key;
             }
         }
 
@@ -203,6 +151,9 @@ namespace gsplat_lfs {
                 return;
             const float block_size = grid.voxel * static_cast<float>(grid.block);
             const float radius = 0.8660254f * block_size;
+            // The loosest band the grid can open: pruning by a narrower one would discard the voxels
+            // a widened band exists to fill.
+            const float band = tsdf_widest_band(grid);
             const glm::ivec3 ijk = decode_key(block_keys[b]);
             const glm::fvec3 center((static_cast<float>(ijk.x) + 0.5f) * block_size, (static_cast<float>(ijk.y) + 0.5f) * block_size,
                                     (static_cast<float>(ijk.z) + 0.5f) * block_size);
@@ -218,8 +169,8 @@ namespace gsplat_lfs {
                                     ? static_cast<float>(view.width) / 6.2831853f
                                     : fmaxf(view.fx, view.fy);
             const bool spans_tiles = focal * radius / pixel.range > static_cast<float>(kTsdfTilePixels);
-            const bool behind = !spans_tiles && seen && pixel.range - radius > block_high + grid.trunc;
-            const bool front = !spans_tiles && seen && pixel.range + radius < block_low - grid.trunc;
+            const bool behind = !spans_tiles && seen && pixel.range - radius > block_high + band;
+            const bool front = !spans_tiles && seen && pixel.range + radius < block_low - band;
             if (front)
                 carve[b] += view_weight(grid, pixel.range);
             if ((seen || spans_tiles) && !behind && !front)
@@ -249,10 +200,11 @@ namespace gsplat_lfs {
                         continue;
                     const float measured = depth[pixel.y * view.width + pixel.x];
                     const float sdf = measured - pixel.range;
-                    if (!(measured > 0.f) || !(sdf > -grid.trunc))
+                    const float band = band_at(grid, depth, pixel.y * view.width + pixel.x, view.width, view.height, measured);
+                    if (!(measured > 0.f) || !(sdf > -band))
                         continue;
                     const float w = view_weight(grid, pixel.range);
-                    sum[first + i] += w * fminf(sdf / grid.trunc, 1.f);
+                    sum[first + i] += w * fminf(sdf / band, 1.f);
                     weight[first + i] += w;
                     views[first + i] += 1;
                 }
@@ -271,60 +223,92 @@ namespace gsplat_lfs {
             return low < block_count && block_keys[low] == key ? low : kNoBlock;
         }
 
+        // Tally slots of the diagnostic path; see tsdf_collect_voxels.
+        constexpr uint32_t kTallyConsidered = 0;
+        constexpr uint32_t kTallyFewViews = 1;
+        constexpr uint32_t kTallyOutOfBand = 2;
+        constexpr uint32_t kTallyNoSignChange = 3;
+        constexpr uint32_t kTallyEmitted = 4;
+        constexpr uint32_t kTallySlots = 5;
+
         __global__ void collect_kernel(const uint64_t* block_keys, const uint32_t block_count, const uint32_t first_block, const uint32_t last_block,
                                        const TsdfGrid grid, const float* sum, const float* weight, const uint16_t* views, const float* carve,
-                                       const uint32_t min_views, uint64_t* keys, float* tsdf, uint64_t* counter) {
+                                       const uint32_t min_views, uint64_t* keys, float* tsdf, uint64_t* counter, uint64_t* reasons) {
+            // Counted per block in shared memory, so the diagnostic run stays cheap when it is on.
+            __shared__ unsigned long long tally[kTallySlots];
+            if (reasons != nullptr) {
+                if (threadIdx.x < kTallySlots)
+                    tally[threadIdx.x] = 0;
+                __syncthreads();
+            }
             const uint32_t b = first_block + blockIdx.x * blockDim.x + threadIdx.x;
-            if (b >= last_block)
-                return;
-            const glm::ivec3 ijk = decode_key(block_keys[b]);
-            const uint32_t side = grid.block;
-            const uint32_t voxels = side * side * side;
-            const auto read = [&](const uint32_t block, const uint32_t i, float& value) {
-                const uint64_t at = static_cast<uint64_t>(block) * voxels + i;
-                if (views[at] < min_views)
-                    return false;
-                value = (sum[at] + carve[block]) / fmaxf(weight[at] + carve[block], 1e-6f);
-                return fabsf(value) < 1.f;
-            };
-            // Found on first use: most blocks' voxels never look across a face.
-            uint32_t faces[6] = {kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock};
-            bool looked[6] = {};
-            const uint32_t stride[3] = {1, side, side * side};
-            const auto opposite = [&](const uint32_t i, const uint32_t local, const int axis, const bool up, const float value) {
-                uint32_t block = b, neighbor;
-                if (up ? local + 1 < side : local > 0) {
-                    neighbor = up ? i + stride[axis] : i - stride[axis];
-                } else {
-                    const int face = 2 * axis + (up ? 1 : 0);
-                    if (!looked[face]) {
-                        looked[face] = true;
-                        glm::ivec3 next = ijk;
-                        next[axis] += up ? 1 : -1;
-                        faces[face] = find_block(block_keys, block_count, encode_key(next.x, next.y, next.z));
+            if (b < last_block) {
+                const glm::ivec3 ijk = decode_key(block_keys[b]);
+                const uint32_t side = grid.block;
+                const uint32_t voxels = side * side * side;
+                // 0 when the value is usable, else the tally slot that rejected it.
+                const auto read = [&](const uint32_t block, const uint32_t i, float& value) {
+                    const uint64_t at = static_cast<uint64_t>(block) * voxels + i;
+                    if (views[at] < min_views)
+                        return kTallyFewViews;
+                    value = (sum[at] + carve[block]) / fmaxf(weight[at] + carve[block], 1e-6f);
+                    return fabsf(value) < 1.f ? 0u : kTallyOutOfBand;
+                };
+                // Found on first use: most blocks' voxels never look across a face.
+                uint32_t faces[6] = {kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock, kNoBlock};
+                bool looked[6] = {};
+                const uint32_t stride[3] = {1, side, side * side};
+                const auto opposite = [&](const uint32_t i, const uint32_t local, const int axis, const bool up, const float value) {
+                    uint32_t block = b, neighbor;
+                    if (up ? local + 1 < side : local > 0) {
+                        neighbor = up ? i + stride[axis] : i - stride[axis];
+                    } else {
+                        const int face = 2 * axis + (up ? 1 : 0);
+                        if (!looked[face]) {
+                            looked[face] = true;
+                            glm::ivec3 next = ijk;
+                            next[axis] += up ? 1 : -1;
+                            faces[face] = find_block(block_keys, block_count, encode_key(next.x, next.y, next.z));
+                        }
+                        block = faces[face];
+                        if (block == kNoBlock)
+                            return false;
+                        neighbor = up ? i - (side - 1) * stride[axis] : i + (side - 1) * stride[axis];
                     }
-                    block = faces[face];
-                    if (block == kNoBlock)
-                        return false;
-                    neighbor = up ? i - (side - 1) * stride[axis] : i + (side - 1) * stride[axis];
+                    float other = 0.f;
+                    return read(block, neighbor, other) == 0u && (other < 0.f) != (value < 0.f);
+                };
+                for (uint32_t i = 0; i < voxels; ++i) {
+                    float value = 0.f;
+                    const uint32_t code = read(b, i, value);
+                    if (reasons != nullptr)
+                        atomicAdd(&tally[kTallyConsidered], 1ull);
+                    if (code != 0u) {
+                        if (reasons != nullptr)
+                            atomicAdd(&tally[code], 1ull);
+                        continue;
+                    }
+                    const uint32_t lx = i % side, ly = (i / side) % side, lz = i / (side * side);
+                    if (!opposite(i, lx, 0, true, value) && !opposite(i, lx, 0, false, value) && !opposite(i, ly, 1, true, value) &&
+                        !opposite(i, ly, 1, false, value) && !opposite(i, lz, 2, true, value) && !opposite(i, lz, 2, false, value)) {
+                        if (reasons != nullptr)
+                            atomicAdd(&tally[kTallyNoSignChange], 1ull);
+                        continue;
+                    }
+                    const uint64_t slot = atomicAdd(reinterpret_cast<unsigned long long*>(counter), 1ull);
+                    if (keys != nullptr) {
+                        const int side_i = static_cast<int>(side);
+                        keys[slot] = encode_key(ijk.x * side_i + static_cast<int>(lx), ijk.y * side_i + static_cast<int>(ly), ijk.z * side_i + static_cast<int>(lz));
+                        tsdf[slot] = value;
+                    }
+                    if (reasons != nullptr)
+                        atomicAdd(&tally[kTallyEmitted], 1ull);
                 }
-                float other = 0.f;
-                return read(block, neighbor, other) && (other < 0.f) != (value < 0.f);
-            };
-            for (uint32_t i = 0; i < voxels; ++i) {
-                float value = 0.f;
-                if (!read(b, i, value))
-                    continue;
-                const uint32_t lx = i % side, ly = (i / side) % side, lz = i / (side * side);
-                if (!opposite(i, lx, 0, true, value) && !opposite(i, lx, 0, false, value) && !opposite(i, ly, 1, true, value) &&
-                    !opposite(i, ly, 1, false, value) && !opposite(i, lz, 2, true, value) && !opposite(i, lz, 2, false, value))
-                    continue;
-                const uint64_t slot = atomicAdd(reinterpret_cast<unsigned long long*>(counter), 1ull);
-                if (keys != nullptr) {
-                    const int side_i = static_cast<int>(side);
-                    keys[slot] = encode_key(ijk.x * side_i + static_cast<int>(lx), ijk.y * side_i + static_cast<int>(ly), ijk.z * side_i + static_cast<int>(lz));
-                    tsdf[slot] = value;
-                }
+            }
+            if (reasons != nullptr) {
+                __syncthreads();
+                if (threadIdx.x < kTallySlots)
+                    atomicAdd(reinterpret_cast<unsigned long long*>(reasons + threadIdx.x), tally[threadIdx.x]);
             }
         }
 
@@ -440,7 +424,7 @@ namespace gsplat_lfs {
         }
 
         __global__ void texture_kernel(const float* texels, const uint32_t count, const TsdfView view, const int32_t view_label, const int32_t* labels, const float* depth, const float* photo,
-                                       const float* low_photo, const float* tolerances,
+                                       const float* low_photo, const float* tolerances, const uint32_t* mask, const bool own_pixel, const bool cross_view_color,
                                        float* low_sum, float* low_weight, float* high, float* best_weight) {
             const uint32_t first = (blockIdx.x * blockDim.x + threadIdx.x) * kVerticesPerThread;
             if (first >= count)
@@ -461,27 +445,74 @@ namespace gsplat_lfs {
                     if (fx0 < 0.f || fy0 < 0.f || fx0 + 1.f >= static_cast<float>(view.width) || fy0 + 1.f >= static_cast<float>(view.height))
                         continue;
                     const uint32_t at = static_cast<uint32_t>(fy0) * width + static_cast<uint32_t>(fx0);
-                    // A texel next to an occluding edge or a mask has no clean color in this view.
-                    const float corners[4] = {depth[at], depth[at + 1], depth[at + width], depth[at + width + 1]};
+                    // A texel next to an occluding edge has no clean color in this view. Only a depth in front of
+                    // the surface hides it; one behind is the mesh and the splats disagreeing about the surface,
+                    // which the photo still colors correctly. Refusing those used to blank almost half the texels,
+                    // which then took a blend of the other views and lost the sharpness of lettering.
+                    const bool chosen = labels[t] == view_label;
                     bool clean = true;
-                    for (const float measured : corners)
-                        clean = clean && measured > 0.f && fabsf(measured - pixel.range) < tolerances[t];
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t corner = at + uint32_t(k >> 1) * width + uint32_t(k & 1);
+                        // A masked pixel has no depth either, but the photo there holds the object the mask took
+                        // out, so it must not color the surface even for the view that owns the texel. The bits
+                        // mark the pixels that are kept, as mesh_apply_mask reads them.
+                        if (mask != nullptr && ((mask[corner >> 5] >> (corner & 31)) & 1u) == 0u) {
+                            clean = false;
+                            break;
+                        }
+                        const float measured = depth[corner];
+                        if (!own_pixel) {
+                            // The original sampler: every corner of the four must lie on the surface, in front or
+                            // behind, which blanked most thin lettering.
+                            clean = clean && measured > 0.f && fabsf(measured - pixel.range) < tolerances[t];
+                            continue;
+                        }
+                        // A hole in the splats is not an occluder. The face-level score already vouched that the
+                        // view that owns this texel sees the face, and demanding a depth at every corner of it
+                        // blanked most thin lettering, which the blend then washed out. The other views have no
+                        // such voucher and keep the strict test, so their detail is not taken from a hole.
+                        if (chosen) {
+                            // The face's own view was vouched for by the face-level score, seven points of which had
+                            // to lie on the surface. A 5 mm texel is finer than the depth map can resolve, so letting
+                            // the four corners veto it turned most of the lettering into the blurred blend of the
+                            // other views. The patch path copies these pixels without asking the depth at all.
+                            continue;
+                        }
+                        if (measured <= 0.f) {
+                            clean = false;
+                            continue;
+                        }
+                        clean = clean && measured >= pixel.range - tolerances[t] &&
+                                measured <= pixel.range + kBehindTolerance * tolerances[t];
+                    }
                     if (!clean)
                         continue;
                     const float w = 1.f / fmaxf(glm::length(center - point), kColorMinDistance);
+                    // The view chosen for the face owns this texel: take its pixel whole. A texel here is usually
+                    // finer than one photo pixel, and bilinear then blends the four pixels around it, which is exactly
+                    // what washes lettering out; the patch path copies the pixel and stays sharp.
                     float color[3], low[3];
-                    sample_bilinear(photo, pixels, at, width, sx - fx0, sy - fy0, color);
+                    if (own_pixel && chosen) {
+                        const uint32_t nx = min(static_cast<uint32_t>(max(sx + .5f, 0.f)), width - 1);
+                        const uint32_t ny = min(static_cast<uint32_t>(max(sy + .5f, 0.f)), view.height - 1);
+                        const uint64_t nearest = static_cast<uint64_t>(ny) * width + nx;
+                        for (uint32_t c = 0; c < 3; ++c)
+                            color[c] = photo[c * static_cast<uint64_t>(pixels) + nearest];
+                    } else {
+                        sample_bilinear(photo, pixels, at, width, sx - fx0, sy - fy0, color);
+                    }
                     sample_bilinear(low_photo, pixels, at, width, sx - fx0, sy - fy0, low);
                     for (uint32_t c = 0; c < 3; ++c)
                         low_sum[3 * static_cast<uint64_t>(t) + c] += w * low[c];
                     low_weight[t] += w;
                     // The chosen view keeps its whole color, and another view only its detail, over the levels of all.
-                    const bool chosen = labels[t] == view_label;
+                    // Composing across views keeps only its detail as well, so that its low frequencies, where photos
+                    // disagree, come from the mean of all rather than from one face's photo.
                     const float rank = chosen ? INFINITY : w;
                     if (rank > best_weight[t]) {
                         best_weight[t] = rank;
                         for (uint32_t c = 0; c < 3; ++c)
-                            high[3 * static_cast<uint64_t>(t) + c] = chosen ? color[c] : color[c] - low[c];
+                            high[3 * static_cast<uint64_t>(t) + c] = chosen && !cross_view_color ? color[c] : color[c] - low[c];
                     }
                 }
             });
@@ -492,10 +523,35 @@ namespace gsplat_lfs {
         }
     } // namespace
 
-    void tsdf_touch_keys(const float* depth, const float* rays, const TsdfView& view, const TsdfGrid& grid, uint64_t* keys, cudaStream_t stream) {
-        const uint64_t samples = static_cast<uint64_t>((view.width + 1) / 2) * ((view.height + 1) / 2);
-        touch_kernel<<<launch_blocks(samples), kThreads, 0, stream>>>(depth, rays, view, grid, keys);
+    void tsdf_touch_keys_range(const float* depth, const float* rays, const TsdfView& view, const TsdfGrid& grid,
+                               const uint32_t reach, const uint64_t first_sample, const uint64_t sample_count,
+                               uint64_t* keys, cudaStream_t stream) {
+        if (sample_count == 0)
+            return;
+        touch_kernel<<<launch_blocks(sample_count), kThreads, 0, stream>>>(depth, rays, view, grid, reach, first_sample,
+                                                                          sample_count, keys);
         LFS_CUDA_LAUNCH_CHECK(stream, "tsdf.touch");
+    }
+
+    void tsdf_touch_keys(const float* depth, const float* rays, const TsdfView& view, const TsdfGrid& grid, const uint32_t reach,
+                         uint64_t* keys, cudaStream_t stream) {
+        const uint64_t samples = static_cast<uint64_t>((view.width + 1) / 2) * ((view.height + 1) / 2);
+        tsdf_touch_keys_range(depth, rays, view, grid, reach, 0, samples, keys, stream);
+    }
+
+    size_t tsdf_sort_unique_workspace_bytes(const size_t count, cudaStream_t stream) {
+        if (count == 0)
+            return 0;
+        uint64_t* keys = nullptr;
+        uint64_t* scratch = nullptr;
+        uint64_t* counter = nullptr;
+        size_t sort_bytes = 0, unique_bytes = 0;
+        LFS_CUDA_CHECK_MSG(cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, keys, scratch, count, 0, 64, stream),
+                           "tsdf.sort_keys workspace query");
+        LFS_CUDA_CHECK_MSG(cub::DeviceSelect::Unique(nullptr, unique_bytes, scratch, keys, counter,
+                                                     static_cast<int64_t>(count), stream),
+                           "tsdf.unique_keys workspace query");
+        return sort_bytes > unique_bytes ? sort_bytes : unique_bytes;
     }
 
     size_t tsdf_sort_unique(uint64_t* keys, uint64_t* scratch, const size_t count, uint64_t* counter, cudaStream_t stream) {
@@ -551,10 +607,13 @@ namespace gsplat_lfs {
     uint64_t tsdf_collect_voxels(const uint64_t* block_keys, const uint32_t block_count, const uint32_t first_block,
                                  const uint32_t last_block, const TsdfGrid& grid,
                                  const float* sum, const float* weight, const uint16_t* views, const float* carve,
-                                 const uint32_t min_views, uint64_t* keys, float* tsdf, uint64_t* counter, cudaStream_t stream) {
+                                 const uint32_t min_views, uint64_t* keys, float* tsdf, uint64_t* counter, cudaStream_t stream,
+                                 uint64_t* reasons) {
         LFS_CUDA_CHECK_MSG(cudaMemsetAsync(counter, 0, sizeof(uint64_t), stream), "tsdf.collect clear");
+        if (reasons != nullptr)
+            LFS_CUDA_CHECK_MSG(cudaMemsetAsync(reasons, 0, kTallySlots * sizeof(uint64_t), stream), "tsdf.collect reasons clear");
         collect_kernel<<<launch_blocks(last_block - first_block), kThreads, 0, stream>>>(block_keys, block_count, first_block, last_block, grid, sum, weight, views, carve,
-                                                                                         min_views, keys, tsdf, counter);
+                                                                                         min_views, keys, tsdf, counter, reasons);
         LFS_CUDA_LAUNCH_CHECK(stream, "tsdf.collect");
         uint64_t count = 0;
         LFS_CUDA_CHECK_MSG(cudaMemcpyAsync(&count, counter, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream), "tsdf.collect count");
@@ -621,10 +680,10 @@ namespace gsplat_lfs {
     }
 
     void mesh_texture_accumulate(const float* texels, const uint32_t count, const TsdfView& view, const int32_t view_label, const int32_t* labels, const float* depth, const float* photo,
-                                 const float* low_photo, const float* tolerances, float* low_sum, float* low_weight,
-                                 float* high, float* best_weight, cudaStream_t stream) {
+                                 const float* low_photo, const float* tolerances, const uint32_t* mask, const bool own_pixel, const bool cross_view_color, float* low_sum,
+                                 float* low_weight, float* high, float* best_weight, cudaStream_t stream) {
         const uint64_t threads = (static_cast<uint64_t>(count) + kVerticesPerThread - 1) / kVerticesPerThread;
-        texture_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(texels, count, view, view_label, labels, depth, photo, low_photo, tolerances, low_sum, low_weight, high, best_weight);
+        texture_kernel<<<launch_blocks(threads), kThreads, 0, stream>>>(texels, count, view, view_label, labels, depth, photo, low_photo, tolerances, mask, own_pixel, cross_view_color, low_sum, low_weight, high, best_weight);
         LFS_CUDA_LAUNCH_CHECK(stream, "mesh.texture");
     }
 
