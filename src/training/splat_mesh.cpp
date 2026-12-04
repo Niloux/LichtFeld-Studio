@@ -103,7 +103,7 @@ namespace lfs::training {
         constexpr double kRamBytesPerVoxel = 65.;
         // The auto voxel is this fraction of one median splat spacing: slightly finer than the
         // point density so thin structures survive, without paying for sub-spacing voxels.
-        constexpr float kAutoVoxelDetail = .60f;
+        constexpr float kAutoVoxelDetail = .65f;
         // Bounds on the automatic size: below the minimum the voxel grid explodes in memory, above
         // the maximum the surface gets too coarse to be worth fusing.
         constexpr float kAutoVoxelSizeMin = .015f;
@@ -4075,20 +4075,32 @@ namespace lfs::training {
                 p[1] = -double(m[1] * m[3] + m[5] * m[7] + m[9] * m[11]);
                 p[2] = -double(m[2] * m[3] + m[6] * m[7] + m[10] * m[11]);
             }
+            const double sampling_seconds = seconds_since(step);
             core::reportProgress(stop, progress, geometry_share * .1f, stage("mesh.stage_delaunay", "Tetrahedralizing"));
             LOG_INFO("Mesh: tetrahedralizing {} samples ({} of {} Gaussians above {:.4g}, {} per Gaussian) and {} cameras",
                      first_obs, kept, gaussians, kAlphaThreshold, kSamplesPerGaussian, views.size());
-            auto triangulation = delaunay3d::compute_delaunay_3d(points.data(), total, 0, false);
-            const int64_t tetrahedra = triangulation.nb_cells;
-            mesh.seconds_render = seconds_since(step);
-            LOG_INFO("Mesh: {} tetrahedra in {:.2f}s", tetrahedra, mesh.seconds_render);
-            if (tetrahedra == 0)
-                throw collisionError("mesh.empty", "No tetrahedra over these splats");
             // float(double(f)) == f, so this copy is exact and gives every vertex one array, cameras included.
+            // The cameras stay in double: far from the origin, rounding one to float would move a hull vertex
+            // by more than the predicates' tolerance.
             std::vector<float> pts_f(points.begin(), points.end());
+            std::vector<double> cam_pts(size_t(3) * views.size());
+            for (size_t c = 0; c < views.size(); ++c)
+                for (int a = 0; a < 3; ++a)
+                    cam_pts[3 * c + size_t(a)] = points[3 * (size_t(first_obs) + c) + size_t(a)];
             points.clear();
             points.shrink_to_fit();
-            const uint32_t* corners = triangulation.cell_vertices.data();
+            // A triangle is kept while its edges stay within a few times the local spacing: dense surfaces
+            // cannot bridge to a neighbour, while a sparsely sampled one keeps the larger triangles it needs.
+            const float spacing = settings.voxel_size / kAutoVoxelDetail;
+            constexpr float local_factor = 8.f;
+            constexpr float ceiling_factor = 20.f;
+            // Three steps narrow a cut edge's bracket to an eighth, which the linear interpolation then
+            // resolves; the default is the reference's cfg.bisection_iters.
+            constexpr int bisect_iterations = 3;
+            // A block carries every point this close to its box, so a tetrahedron that straddles the box
+            // boundary is triangulated as it would be globally. The cap below never keeps an edge longer than
+            // this, so nothing it keeps can depend on a point the block left out.
+            const float block_margin = ceiling_factor * spacing;
 
             // The view-independent half of the field: the Gaussians' own density, which no camera's depth can
             // vote away. Without it the ground is only what the cameras happen to read at grazing angles, and
@@ -4406,50 +4418,20 @@ namespace lfs::training {
             }
             mesh.seconds_fusion = seconds_since(step);
 
-            step = Clock::now();
-            mesh.band_voxels = size_t(tetrahedra);
-            mesh.blocks = size_t(tetrahedra);
             // A tetrahedron bridging two surfaces apart cuts a triangle across the gap, and where it lands is
             // decided by the field cancelling, not by either surface. A bridge crosses much more than the
             // splat spacing at the two surfaces it joins, so a triangle is kept only while its edges stay
             // within a few times the local spacing. The local spacing is the shortest Delaunay edge at the
             // tetrahedron's corners, floored by the global one: dense surfaces cannot bridge to a neighbour,
             // while a sparsely sampled one keeps the larger triangles it needs.
-            const float spacing = settings.voxel_size / kAutoVoxelDetail;
-            // A triangle is kept while its edges stay within a few times the local spacing: dense surfaces
-            // cannot bridge to a neighbour, while a sparsely sampled one keeps the larger triangles it needs.
-            constexpr float local_factor = 8.f;
-            constexpr float ceiling_factor = 20.f;
-            // Three steps narrow a cut edge's bracket to an eighth, which the linear interpolation then
-            // resolves; the default is the reference's cfg.bisection_iters.
-            constexpr int bisect_iterations = 3;
             // Per-vertex local spacing, squared: the shortest incident Delaunay edge.
             std::vector<float> local2(size_t(first_obs), std::numeric_limits<float>::infinity());
-            for (int64_t t = 0; t < tetrahedra; ++t) {
-                const uint32_t* c = corners + 4 * t;
-                for (int e = 0; e < 6; ++e) {
-                    const int a = int(c[meshing::kTetEdge[e][0]]), b = int(c[meshing::kTetEdge[e][1]]);
-                    if (a >= first_obs || b >= first_obs)
-                        continue;
-                    const float dx = pts_f[3 * size_t(a)] - pts_f[3 * size_t(b)];
-                    const float dy = pts_f[3 * size_t(a) + 1] - pts_f[3 * size_t(b) + 1];
-                    const float dz = pts_f[3 * size_t(a) + 2] - pts_f[3 * size_t(b) + 2];
-                    const float d2 = dx * dx + dy * dy + dz * dz;
-                    local2[size_t(a)] = std::min(local2[size_t(a)], d2);
-                    local2[size_t(b)] = std::min(local2[size_t(b)], d2);
-                }
-            }
             const auto local_spacing = [&](const int v) {
                 if (v >= first_obs)
                     return spacing;
                 const float d2 = local2[size_t(v)];
                 return std::isfinite(d2) ? std::max(std::sqrt(d2), spacing) : spacing;
             };
-
-            // Collect the unique cut edges once, so each edge's vertex can be refined by the field before
-            // the triangles are emitted.
-            meshing::EdgeTable edge_table(size_t(tetrahedra) / 4 + 1024);
-            std::vector<uint32_t> edge_a, edge_b;
             // A tetrahedron whose solid side is only occluded interior carries a surface no camera supports,
             // so it is skipped to leave the pocket open. A single solid corner that a camera saw within its
             // band keeps the tetra, which is what keeps a thin pole's front surface from being eaten away.
@@ -4466,28 +4448,188 @@ namespace lfs::training {
                 }
                 return solid && !known_solid;
             };
-            for (int64_t t = 0; t < tetrahedra; ++t) {
-                const uint32_t* c = corners + 4 * t;
-                if (unknown_tetra(c))
-                    continue;
-                int code = 0;
-                for (int j = 0; j < 4; ++j)
-                    if (occ[size_t(c[j])] < iso)
-                        code |= 1 << j;
-                if (code == 0 || code == 15)
-                    continue;
-                const auto& table = meshing::kMT[code];
-                for (int tri = 0; tri < table.ntri; ++tri)
-                    for (int e = 0; e < 3; ++e) {
-                        const int* pair = table.e[tri][e];
-                        const int va = int(c[pair[0]]), vb = int(c[pair[1]]);
-                        const int32_t id = int32_t(edge_a.size());
-                        if (edge_table.insert(meshing::edge_key(va, vb, int64_t(total)), id) < 0) {
-                            edge_a.push_back(uint32_t(va));
-                            edge_b.push_back(uint32_t(vb));
-                        }
+
+            // One global Delaunay over the whole cloud needs about 300 bytes per point, which a five-million
+            // splat scene turns into 21 GB. Blocking splits the cloud into boxes of a few million points,
+            // triangulates each with its neighbourhood and keeps only the tetrahedra whose centroid lies in
+            // the box. The cores tile the scene, so every tetrahedron is emitted once and none is missed,
+            // while the global cut-edge table below still welds the blocks into one surface.
+            struct MeshBlock {
+                float lo[3];
+                float hi[3];
+            };
+            std::vector<MeshBlock> blocks;
+            step = Clock::now();
+            {
+                float gmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, gmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+                for (int i = 0; i < first_obs; ++i)
+                    for (int a = 0; a < 3; ++a) {
+                        gmin[a] = std::min(gmin[a], pts_f[3 * size_t(i) + size_t(a)]);
+                        gmax[a] = std::max(gmax[a], pts_f[3 * size_t(i) + size_t(a)]);
                     }
+                for (int a = 0; a < 3; ++a) {
+                    gmin[a] -= block_margin;
+                    gmax[a] += block_margin;
+                }
+                // A block's own triangulation peaks near 1 GB at 3M points, and the margin adds a fraction
+                // of the block again; the block count then follows the scene's point count.
+                constexpr size_t kBlockTarget = 3'000'000;
+                struct SplitTask {
+                    size_t begin, end;
+                    MeshBlock box;
+                };
+                std::vector<int> order(static_cast<size_t>(first_obs));
+                std::iota(order.begin(), order.end(), 0);
+                std::vector<SplitTask> tasks;
+                tasks.push_back({0, size_t(first_obs), {}});
+                for (int a = 0; a < 3; ++a) {
+                    tasks.back().box.lo[a] = gmin[a];
+                    tasks.back().box.hi[a] = gmax[a];
+                }
+                while (!tasks.empty()) {
+                    const SplitTask task = tasks.back();
+                    tasks.pop_back();
+                    const size_t n = task.end - task.begin;
+                    if (n <= kBlockTarget) {
+                        blocks.push_back(task.box);
+                        continue;
+                    }
+                    int axis = 0;
+                    for (int a = 1; a < 3; ++a)
+                        if (task.box.hi[a] - task.box.lo[a] > task.box.hi[axis] - task.box.lo[axis])
+                            axis = a;
+                    if (!(task.box.hi[axis] - task.box.lo[axis] > 1e-9f)) {
+                        blocks.push_back(task.box);
+                        continue;
+                    }
+                    const size_t mid = task.begin + n / 2;
+                    using diff_t = std::vector<int>::difference_type;
+                    std::nth_element(order.begin() + diff_t(task.begin),
+                                     order.begin() + diff_t(mid),
+                                     order.begin() + diff_t(task.end),
+                                     [&](const int a, const int b) {
+                                         return pts_f[3 * size_t(a) + size_t(axis)] <
+                                                pts_f[3 * size_t(b) + size_t(axis)];
+                                     });
+                    const float split = pts_f[3 * size_t(order[mid]) + size_t(axis)];
+                    if (!(split > task.box.lo[axis] && split < task.box.hi[axis])) {
+                        blocks.push_back(task.box);
+                        continue;
+                    }
+                    SplitTask left = task, right = task;
+                    left.end = mid;
+                    left.box.hi[axis] = split;
+                    right.begin = mid;
+                    right.box.lo[axis] = split;
+                    tasks.push_back(left);
+                    tasks.push_back(right);
+                }
+                std::vector<int>().swap(order);
             }
+            LOG_INFO("Mesh: {} blocks over {} samples, {:.3g} m margin", blocks.size(), first_obs, block_margin);
+
+            // Collect the unique cut edges once, so each edge's vertex can be refined by the field before
+            // the triangles are emitted. The crossing tetrahedra are kept by their four global corner ids,
+            // which is all the face pass needs after the per-block triangulations are gone.
+            meshing::EdgeTable edge_table(size_t(total) * 3 / 2 + 1024);
+            std::vector<uint32_t> edge_a, edge_b;
+            struct CrossingTet {
+                uint32_t c[4];
+            };
+            std::vector<CrossingTet> crossing;
+            int64_t core_tetrahedra = 0;
+            {
+                const int64_t key_span = int64_t(total);
+                const size_t block_input = size_t(first_obs) / std::max<size_t>(blocks.size(), 1) + size_t(views.size());
+                std::vector<double> sub_points;
+                std::vector<int> sub_gid;
+                sub_points.reserve(3 * (block_input + block_input / 2));
+                sub_gid.reserve(block_input + block_input / 2);
+                for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                    const MeshBlock& box = blocks[bi];
+                    float elo[3], ehi[3];
+                    for (int a = 0; a < 3; ++a) {
+                        elo[a] = box.lo[a] - block_margin;
+                        ehi[a] = box.hi[a] + block_margin;
+                    }
+                    sub_gid.clear();
+                    sub_points.clear();
+                    for (int i = 0; i < first_obs; ++i) {
+                        const float* p = &pts_f[3 * size_t(i)];
+                        if (p[0] < elo[0] || p[0] > ehi[0] || p[1] < elo[1] || p[1] > ehi[1] ||
+                            p[2] < elo[2] || p[2] > ehi[2])
+                            continue;
+                        sub_gid.push_back(i);
+                        sub_points.push_back(double(p[0]));
+                        sub_points.push_back(double(p[1]));
+                        sub_points.push_back(double(p[2]));
+                    }
+                    for (size_t c = 0; c < views.size(); ++c) {
+                        sub_gid.push_back(first_obs + int(c));
+                        sub_points.push_back(cam_pts[3 * c]);
+                        sub_points.push_back(cam_pts[3 * c + 1]);
+                        sub_points.push_back(cam_pts[3 * c + 2]);
+                    }
+                    const auto triangulation = delaunay3d::compute_delaunay_3d(
+                        sub_points.data(), int(sub_gid.size()), 0, false);
+                    int64_t own_tets = 0;
+                    for (int64_t t = 0; t < triangulation.nb_cells; ++t) {
+                        const uint32_t* lc = &triangulation.cell_vertices[4 * size_t(t)];
+                        uint32_t c[4];
+                        float centroid[3] = {0.f, 0.f, 0.f};
+                        for (int j = 0; j < 4; ++j) {
+                            c[j] = uint32_t(sub_gid[size_t(lc[j])]);
+                            for (int a = 0; a < 3; ++a)
+                                centroid[a] += pts_f[3 * size_t(c[j]) + size_t(a)];
+                        }
+                        for (int a = 0; a < 3; ++a)
+                            centroid[a] *= .25f;
+                        bool inside = true;
+                        for (int a = 0; a < 3; ++a)
+                            inside &= centroid[a] >= box.lo[a] && centroid[a] < box.hi[a];
+                        if (!inside)
+                            continue;
+                        ++own_tets;
+                        for (int e = 0; e < 6; ++e) {
+                            const int a = int(c[meshing::kTetEdge[e][0]]), b = int(c[meshing::kTetEdge[e][1]]);
+                            if (a >= first_obs || b >= first_obs)
+                                continue;
+                            const float dx = pts_f[3 * size_t(a)] - pts_f[3 * size_t(b)];
+                            const float dy = pts_f[3 * size_t(a) + 1] - pts_f[3 * size_t(b) + 1];
+                            const float dz = pts_f[3 * size_t(a) + 2] - pts_f[3 * size_t(b) + 2];
+                            const float d2 = dx * dx + dy * dy + dz * dz;
+                            local2[size_t(a)] = std::min(local2[size_t(a)], d2);
+                            local2[size_t(b)] = std::min(local2[size_t(b)], d2);
+                        }
+                        int code = 0;
+                        for (int j = 0; j < 4; ++j)
+                            if (occ[size_t(c[j])] < iso)
+                                code |= 1 << j;
+                        if (code == 0 || code == 15 || unknown_tetra(c))
+                            continue;
+                        const auto& table = meshing::kMT[code];
+                        for (int tri = 0; tri < table.ntri; ++tri)
+                            for (int e = 0; e < 3; ++e) {
+                                const int* pair = table.e[tri][e];
+                                const int va = int(c[pair[0]]), vb = int(c[pair[1]]);
+                                if (edge_table.insert(meshing::edge_key(va, vb, key_span), int32_t(edge_a.size())) < 0) {
+                                    edge_a.push_back(uint32_t(va));
+                                    edge_b.push_back(uint32_t(vb));
+                                }
+                            }
+                        crossing.push_back({{c[0], c[1], c[2], c[3]}});
+                    }
+                    core_tetrahedra += own_tets;
+                    LOG_INFO("Mesh: block {} of {}: {} input points, {} tetrahedra, {} kept", bi + 1, blocks.size(),
+                             sub_gid.size(), triangulation.nb_cells, own_tets);
+                }
+            }
+            mesh.band_voxels = size_t(core_tetrahedra);
+            mesh.blocks = size_t(core_tetrahedra);
+            mesh.seconds_render = sampling_seconds + seconds_since(step);
+            if (core_tetrahedra == 0)
+                throw collisionError("mesh.empty", "No tetrahedra over these splats");
+            step = Clock::now();
             const size_t edge_count = edge_a.size();
 
             // Bisection: the vertex of a cut edge belongs where the field crosses iso, which the linear
@@ -4495,7 +4637,10 @@ namespace lfs::training {
             // there, which is what keeps a thin pole and a rim from rounding off.
             std::vector<float> t_lo(edge_count, 0.f), t_hi(edge_count, 1.f), t_edge(edge_count, .5f);
             std::vector<int8_t> side(edge_count, 1);
-            std::vector<float> bisect_pts(size_t(3) * edge_count);
+            // The bisection's midpoints reuse the vertex buffer: both hold three floats per edge, and the
+            // final placement overwrites the midpoints once the bracket has converged. A second
+            // 3*edge_count buffer would be another 0.6 GB on a 5-million-splat scene.
+            std::vector<std::array<float, 3>> vertices(edge_count);
             for (size_t e = 0; e < edge_count; ++e) {
                 const int a = int(edge_a[e]), b = int(edge_b[e]);
                 const float oa = occ[size_t(a)], ob = occ[size_t(b)];
@@ -4503,48 +4648,62 @@ namespace lfs::training {
                 const float delta = ob - oa;
                 t_edge[e] = delta != 0.f ? std::min(std::max((iso - oa) / delta, 0.f), 1.f) : .5f;
             }
+            // Evaluate the cut edges a chunk at a time: the view sampler builds six full-size host and
+            // device arrays, which on 51M edges is a 1.5 GB spike on top of the bisection's own arrays.
+            // Eight million edges cap that at about 0.25 GB, at the cost of rendering the moments a few
+            // more times; the chunk's own results are consumed before the next chunk starts.
+            constexpr size_t kBisectChunk = 8'000'000;
             for (int it = 0; it < bisect_iterations && edge_count > 0; ++it) {
-                for (size_t e = 0; e < edge_count; ++e) {
-                    const int a = int(edge_a[e]), b = int(edge_b[e]);
-                    const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
-                    for (int c = 0; c < 3; ++c)
-                        bisect_pts[3 * e + c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
-                }
-                const auto mid_occ = evaluate_occ(bisect_pts.data(), int(edge_count), false);
-                for (size_t e = 0; e < edge_count; ++e) {
-                    const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
-                    if ((mid_occ[e] < iso ? int8_t(-1) : int8_t(1)) == side[e])
-                        t_lo[e] = t;
-                    else
-                        t_hi[e] = t;
+                for (size_t begin = 0; begin < edge_count; begin += kBisectChunk) {
+                    const size_t end = std::min(edge_count, begin + kBisectChunk);
+                    for (size_t e = begin; e < end; ++e) {
+                        const int a = int(edge_a[e]), b = int(edge_b[e]);
+                        const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
+                        for (int c = 0; c < 3; ++c)
+                            vertices[e][c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
+                    }
+                    const auto chunk_occ = evaluate_occ(
+                        reinterpret_cast<const float*>(vertices.data() + begin), int(end - begin), false);
+                    for (size_t e = begin; e < end; ++e) {
+                        const float t = it == 0 ? t_edge[e] : .5f * (t_lo[e] + t_hi[e]);
+                        if ((chunk_occ[e - begin] < iso ? int8_t(-1) : int8_t(1)) == side[e])
+                            t_lo[e] = t;
+                        else
+                            t_hi[e] = t;
+                    }
                 }
             }
             for (size_t e = 0; e < edge_count; ++e)
                 t_edge[e] = .5f * (t_lo[e] + t_hi[e]);
+            // The bracket is resolved into t_edge now, so the bracket arrays buy nothing further and would
+            // sit through the face loop as dead weight.
+            std::vector<float>().swap(t_lo);
+            std::vector<float>().swap(t_hi);
+            std::vector<int8_t>().swap(side);
 
-            std::vector<std::array<float, 3>> vertices(edge_count);
             for (size_t e = 0; e < edge_count; ++e) {
                 const int a = int(edge_a[e]), b = int(edge_b[e]);
                 const float t = t_edge[e];
                 for (int c = 0; c < 3; ++c)
                     vertices[e][c] = pts_f[3 * size_t(a) + c] + t * (pts_f[3 * size_t(b) + c] - pts_f[3 * size_t(a) + c]);
             }
+            // The face pass reads the tetrahedron corners and the edge table only, so the endpoints and the
+            // parameters that placed the vertices go before the face array grows.
+            std::vector<uint32_t>().swap(edge_a);
+            std::vector<uint32_t>().swap(edge_b);
+            std::vector<float>().swap(t_edge);
             std::vector<std::array<int32_t, 3>> faces;
             faces.reserve(edge_count * 2);
             size_t capped = 0;
             LOG_INFO("Mesh: adaptive {} cut edges, {} bisection steps, edges capped at {} x local spacing (floor {:.3g} m, ceiling {:.3g} m)",
                      edge_count, bisect_iterations, local_factor, spacing, ceiling_factor * spacing);
-            for (int64_t t = 0; t < tetrahedra; ++t) {
-                const uint32_t* c = corners + 4 * t;
-                if (unknown_tetra(c))
-                    continue;
+            for (const CrossingTet& ct : crossing) {
+                const uint32_t* c = ct.c;
                 // The table indexes corners on the empty side of the surface; its bit set means empty.
                 int code = 0;
                 for (int j = 0; j < 4; ++j)
                     if (occ[size_t(c[j])] < iso)
                         code |= 1 << j;
-                if (code == 0 || code == 15)
-                    continue;
                 const auto& table = meshing::kMT[code];
                 // Delaunay tetrahedra have no consistent orientation, so each triangle is wound by the field:
                 // its normal points from the solid corners towards the free ones.
@@ -4599,6 +4758,7 @@ namespace lfs::training {
                     faces.push_back(f);
                 }
             }
+            std::vector<CrossingTet>().swap(crossing);
             mesh.vertices = std::move(vertices);
             mesh.faces = std::move(faces);
             mesh.seconds_extract = seconds_since(step);

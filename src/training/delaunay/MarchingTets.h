@@ -63,7 +63,7 @@ public:
     }
     // The id already stored for `k`, or -1 after storing `id` for it.
     int insert(int64_t k, int id) {
-        if ((load_ + 1) * 4 > (mask_ + 1) * 3) grow();
+        if ((load_ + 1) * 20 > (mask_ + 1) * 17) grow();
         size_t i = (size_t)mix(k) & mask_;
         while (keys_[i] != kEmpty) {
             if (keys_[i] == k) return vals_[i];

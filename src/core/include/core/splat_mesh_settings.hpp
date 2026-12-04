@@ -25,13 +25,13 @@ namespace lfs::core {
 
     // Distances are in scene units. The defaults are tuned on metric indoor scans.
     struct SplatMeshSettings {
-        float voxel_size = .0f; // 0 derives the voxel as 0.6x the model's median splat spacing
+        float voxel_size = .0f; // 0 derives the voxel as 0.65x the model's median splat spacing
         int block_voxels = 8;
         // Occupancy the adaptive surface counts as solid at, for the final classification only. Lower surfaces
         // faint splats at the cost of noise; 0.5 is neutral. The camera depth vote, carve normalization and
         // occluded-interior test stay fixed at 0.5, so this no longer moves the surface the cameras see.
         // Ignored by the uniform method.
-        float iso_threshold = .3f;
+        float iso_threshold = .4f;
         float truncation = 0.f;        // band around the surface; narrower than the depth spread opens holes. 0 = automatic
         // Widens the band where neighbouring pixels of a depth map disagree: band = max(trunc,
         // trunc_gradient * local depth step), capped at trunc_cap. 0 keeps trunc everywhere.
