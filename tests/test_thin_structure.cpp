@@ -93,9 +93,9 @@ namespace lfs::training {
         }
         static bool allocated(const Trainer& trainer) {
             return trainer.thin_structure_workspace_.horizontal.is_valid() ||
+                   trainer.thin_structure_workspace_.scratch.is_valid() ||
                    trainer.thin_structure_weight_buffer_.is_valid() ||
-                   trainer.thin_structure_map_buffer_.is_valid() ||
-                   !trainer.thin_structure_cache_.empty();
+                   trainer.thin_structure_map_buffer_.is_valid();
         }
         struct FinishedLoss {
             core::Tensor loss;

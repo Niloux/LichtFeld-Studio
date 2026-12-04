@@ -94,6 +94,7 @@ namespace lfs::rendering::exportpp {
         }
 
         __global__ void composite_skybox_band_kernel(const SkyboxCompositeParams p,
+                                                     const float* __restrict__ cubemap_residual,
                                                      const float* __restrict__ rgb_chw,
                                                      const float* __restrict__ alpha,
                                                      unsigned char* __restrict__ dst) {
@@ -118,7 +119,9 @@ namespace lfs::rendering::exportpp {
                 m[2] * dir.x + m[5] * dir.y + m[8] * dir.z,
             });
             float sky_rgb[3];
-            lfs::core::eval_skybox_sh_rgb_raw(p.coeffs, p.degree, data_dir.x, data_dir.y, data_dir.z, sky_rgb);
+            lfs::core::eval_skybox_rgb_raw(
+                p.coeffs, p.degree, cubemap_residual, p.cubemap_res,
+                data_dir.x, data_dir.y, data_dir.z, sky_rgb);
             const envmath::Vec3 background{
                 fmaxf(sky_rgb[0] * p.exposure_factor, 0.0f),
                 fmaxf(sky_rgb[1] * p.exposure_factor, 0.0f),
@@ -160,12 +163,12 @@ namespace lfs::rendering::exportpp {
         return cudaPeekAtLastError();
     }
 
-    cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* const rgb_chw,
-                                          const float* const alpha, unsigned char* const dst,
-                                          const cudaStream_t stream) {
+    cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* const cubemap_residual,
+                                          const float* const rgb_chw, const float* const alpha,
+                                          unsigned char* const dst, const cudaStream_t stream) {
         const int num_pixels = params.band_width * params.band_height;
         composite_skybox_band_kernel<<<divUp(num_pixels, kBlockSize), kBlockSize, 0, stream>>>(
-            params, rgb_chw, alpha, dst);
+            params, cubemap_residual, rgb_chw, alpha, dst);
         return cudaPeekAtLastError();
     }
 

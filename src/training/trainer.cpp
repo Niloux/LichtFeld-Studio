@@ -5,6 +5,7 @@
 #include "trainer.hpp"
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
+#include "components/normal_bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/holdout_appearance.hpp"
@@ -21,6 +22,7 @@
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/memory_arena.hpp"
+#include "core/cuda/vmm_device_buffer.hpp"
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/environment.hpp"
@@ -944,8 +946,29 @@ namespace lfs::training {
                 record_vram_current(scope, "arena.frame_buffers", frame_bytes);
             }
             record_rasterizer_arena_disclosure(scope);
-            record_vram_current(scope, "forward.isect_ids", static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int64_t));
+            if (ctx.isect_keys32_ptr != nullptr) {
+                record_vram_current(scope, "forward.isect_keys32",
+                                    static_cast<std::size_t>(ctx.n_isects) * sizeof(std::uint32_t));
+                record_vram_current(scope, "forward.isect_ids", 0);
+            } else {
+                record_vram_current(scope, "forward.isect_keys32", 0);
+                record_vram_current(scope, "forward.isect_ids",
+                                    static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int64_t));
+            }
             record_vram_current(scope, "forward.flatten_ids", static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int32_t));
+            const auto vmm_stats = gsplat_lfs::intersect_thread_local_cache_stats();
+            record_vram_current(scope, "vmm.committed_bytes", vmm_stats.total_committed_bytes,
+                                false, lfs::diagnostics::VramAllocationMethod::Direct);
+            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+            profiler.setGauge("vram.audit.cuda.standalone_vmm_bytes",
+                              static_cast<double>(lfs::core::VmmDeviceBuffer::standalone_committed_bytes()));
+            const auto proc_snap = profiler.snapshot().process;
+            const std::size_t pool_slack =
+                (proc_snap.cuda_pool_valid && proc_snap.cuda_pool_reserved > proc_snap.cuda_pool_used)
+                    ? (proc_snap.cuda_pool_reserved - proc_snap.cuda_pool_used)
+                    : 0;
+            profiler.setGauge("vram.audit.cuda_pool.reserved_minus_used_bytes",
+                              static_cast<double>(pool_slack));
             record_vram_tensor(scope, "output.image", output.image);
             record_vram_tensor(scope, "output.alpha", output.alpha);
             record_vram_tensor(scope, "camera.K_tensor", ctx.K_tensor);
@@ -1233,6 +1256,9 @@ namespace lfs::training {
         // optimizer, evaluator, and source background image for resume.
         bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
+        sat_mask_buffer_ = {};
+        normal_target_grad_ = {};
+        camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
@@ -1356,6 +1382,7 @@ namespace lfs::training {
         // Reset all components
         progress_.reset();
         bilateral_grid_.reset();
+        normal_bilateral_grid_.reset();
         ppisp_.reset();
         ppisp_controller_pool_.reset();
         pose_refinement_.reset();
@@ -1563,6 +1590,34 @@ namespace lfs::training {
         }
     }
 
+    std::expected<void, std::string> Trainer::initialize_normal_bilateral_grid() {
+        if (!params_.optimization.use_normal_bilateral_grid || !params_.optimization.use_normal_loss) {
+            normal_bilateral_grid_.reset();
+            return {};
+        }
+        try {
+            auto slots = camera_slot_count();
+            if (!slots)
+                return std::unexpected(std::string(slots.error().user_message()));
+            const int camera_slots = *slots;
+            NormalBilateralGrid::Config config;
+            config.lr = params_.optimization.normal_bilateral_grid_lr;
+            config.tv_weight = params_.optimization.normal_bilateral_grid_tv_weight;
+            normal_bilateral_grid_ = std::make_unique<NormalBilateralGrid>(
+                camera_slots,
+                kernels::kNormalGridX,
+                kernels::kNormalGridY,
+                kernels::kNormalGridZ,
+                config);
+            LOG_INFO("Normal bilateral grid initialized: {}x{}x{} for {} camera slots (lr={:.2e}, tv={:.2f})",
+                     kernels::kNormalGridX, kernels::kNormalGridY, kernels::kNormalGridZ,
+                     camera_slots, config.lr, config.tv_weight);
+            return {};
+        } catch (const std::exception& e) {
+            return std::unexpected(std::format("Failed to init normal bilateral grid: {}", e.what()));
+        }
+    }
+
     std::expected<void, std::string> Trainer::initialize_rolling_shutter(
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
         clear_rolling_shutter(cameras);
@@ -1602,20 +1657,50 @@ namespace lfs::training {
             const std::filesystem::path& data_path) {
             std::vector<int> uids;
             std::vector<std::filesystem::path> paths;
+            std::vector<std::filesystem::path> rel_names;
             for (const auto& cam : dataset.get_cameras()) {
                 if (cam && ppisp.is_known_frame(cam->uid())) {
                     uids.push_back(cam->uid());
                     paths.push_back(cam->image_path());
+                    rel_names.push_back(lfs::core::utf8_to_path(cam->image_name()));
                 }
             }
-            const auto evs = lfs::core::exif_exposure_ev_for_training_images(paths, data_path);
-            std::vector<std::pair<int, float>> uid_ev;
-            uid_ev.reserve(evs.size());
-            for (size_t i = 0; i < evs.size(); ++i) {
-                if (evs[i]) {
-                    const float ev = static_cast<float>(*evs[i]);
-                    uid_ev.emplace_back(uids[i], ev);
+            const auto exifs = lfs::core::photo_exif_for_training_images(paths, data_path, rel_names);
+            struct Entry {
+                int uid;
+                double ev;
+                std::string group_key;
+                uint8_t factor_mask;
+            };
+            std::vector<Entry> entries;
+            entries.reserve(exifs.size());
+            std::unordered_map<std::string, std::pair<double, size_t>> group_sums;
+            bool any_incomplete = false;
+            for (size_t i = 0; i < exifs.size(); ++i) {
+                if (!exifs[i].exposure_ev) {
+                    continue;
                 }
+                const auto mask = exifs[i].exposure_factor_mask;
+                any_incomplete = any_incomplete || (mask != 0x7u);
+                const std::string key =
+                    lfs::core::path_to_utf8(rel_names[i].parent_path()) + "#" + std::to_string(mask);
+                entries.push_back({uids[i], *exifs[i].exposure_ev, key, mask});
+                auto& acc = group_sums[key];
+                acc.first += *exifs[i].exposure_ev;
+                acc.second += 1;
+            }
+            // Partial factor masks (missing N or ISO) shift the raw log2 baseline across cameras/subfolders.
+            // Center each (parent_folder, factor_mask) group around zero when partial tags mix with other groups.
+            const bool recenter_groups = any_incomplete && group_sums.size() > 1;
+            std::vector<std::pair<int, float>> uid_ev;
+            uid_ev.reserve(entries.size());
+            for (const auto& entry : entries) {
+                double ev = entry.ev;
+                if (recenter_groups) {
+                    const auto& [sum, count] = group_sums.at(entry.group_key);
+                    ev -= sum / static_cast<double>(count);
+                }
+                uid_ev.emplace_back(entry.uid, static_cast<float>(ev));
             }
             return uid_ev;
         }
@@ -4330,6 +4415,9 @@ namespace lfs::training {
             if (auto result = initialize_bilateral_grid(); !result) {
                 return std::unexpected(result.error());
             }
+            if (auto result = initialize_normal_bilateral_grid(); !result) {
+                return std::unexpected(result.error());
+            }
 
             // Initialize PPISP if enabled
             if (auto result = initialize_ppisp(); !result) {
@@ -4347,6 +4435,17 @@ namespace lfs::training {
             }
 
             photometric_weights_.load(params_.dataset.data_path, train_dataset_->get_cameras());
+
+            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                auto& sky = ensure_skybox();
+                if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
+                    sky.fit_parallax_prior(
+                        train_dataset_->get_cameras(),
+                        params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
+                        params_.optimization.use_alpha_as_mask);
+                }
+                publish_skybox_snapshot();
+            }
 
             // Apply undistortion to camera intrinsics (params already precomputed at load time)
             if (params.optimization.undistort) {
@@ -4367,14 +4466,6 @@ namespace lfs::training {
                 if (prepared > 0) {
                     LOG_INFO("Prepared undistortion for {} cameras", prepared);
                 }
-            }
-
-            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
-                auto& sky = ensure_skybox();
-                if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
-                    sky.fit_parallax_prior(train_dataset_->get_cameras());
-                }
-                publish_skybox_snapshot();
             }
 
             pose_refinement_.reset();
@@ -5002,6 +5093,9 @@ namespace lfs::training {
         bg_image_base_ = {};
         bg_image_cache_.clear();
         random_bg_buffer_ = {};
+        sat_mask_buffer_ = {};
+        normal_target_grad_ = {};
+        camera_mean_luma_.clear();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
         pipelined_normal_ = {};
@@ -5033,6 +5127,7 @@ namespace lfs::training {
         gradient_residual_workspace_ = {};
         strategy_.reset();
         bilateral_grid_.reset();
+        normal_bilateral_grid_.reset();
         ppisp_.reset();
         ppisp_controller_pool_.reset();
         pose_refinement_.reset();
@@ -5162,6 +5257,18 @@ namespace lfs::training {
     void Trainer::apply_param_side_effects(
         const lfs::core::param::TrainingParameters& params,
         const bool bg_image_path_changed) {
+        // Fit any newly created skybox prior outside render_mutex_ so image/mask disk I/O
+        // does not stall the viewport render thread.
+        std::unique_ptr<BackgroundSH> new_skybox;
+        if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
+            !skybox_ && train_dataset_) {
+            new_skybox = std::make_unique<BackgroundSH>();
+            new_skybox->fit_parallax_prior(
+                train_dataset_->get_cameras(),
+                params.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
+                params.optimization.use_alpha_as_mask);
+        }
+
         // Metrics render under render_mutex_ shared and read background_ directly.
         // Publish the parameter-dependent tensors as one exclusive update.
         const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
@@ -5173,7 +5280,10 @@ namespace lfs::training {
         }
         // A sky learned earlier in the run is kept when the mode switches away and back.
         if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
-            (void)ensure_skybox();
+            if (!skybox_ && new_skybox)
+                skybox_ = std::move(new_skybox);
+            else
+                (void)ensure_skybox();
             publish_skybox_snapshot();
         } else {
             skybox_bg_buffer_ = {};
@@ -7386,103 +7496,8 @@ namespace lfs::training {
         bg_image_cache_clock_ = 0;
     }
 
-    size_t Trainer::map_cache_budget_bytes() const {
-        size_t free_bytes = 0;
-        size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            return EDGE_WEIGHT_CACHE_BUDGET_BYTES;
-        }
-        const size_t cached_bytes = edge_weight_cache_bytes_ + thin_structure_cache_bytes_;
-        const size_t usable = free_bytes + cached_bytes;
-        if (usable <= MAP_CACHE_MIN_FREE_VRAM_BYTES) {
-            return 0;
-        }
-        return std::min(MAP_CACHE_MAX_BUDGET_BYTES, (usable - MAP_CACHE_MIN_FREE_VRAM_BYTES) / 2);
-    }
-
-    void Trainer::evict_map_caches_for_entry(const bool for_edge_cache, const size_t map_bytes,
-                                             const size_t budget_bytes, const size_t height, const size_t width,
-                                             core::Tensor& recycled) {
-        const auto evict_thin = [&](const bool try_recycle) {
-            const auto lru = std::min_element(
-                thin_structure_cache_.begin(), thin_structure_cache_.end(),
-                [](const auto& left, const auto& right) {
-                    return left.second.last_used < right.second.last_used;
-                });
-            if (try_recycle && !recycled.is_valid() && lru->second.key.height == height &&
-                lru->second.key.width == width &&
-                lru->second.tensor.dtype() == core::DataType::UInt8) {
-                recycled = std::move(lru->second.tensor);
-            }
-            thin_structure_cache_bytes_ -= std::min(thin_structure_cache_bytes_, lru->second.allocation_bytes);
-            thin_structure_cache_.erase(lru);
-        };
-        const auto evict_edge = [&](const bool try_recycle) {
-            const auto lru = std::min_element(
-                edge_weight_cache_.begin(), edge_weight_cache_.end(),
-                [](const auto& left, const auto& right) {
-                    return left.second.last_used < right.second.last_used;
-                });
-            if (try_recycle && !recycled.is_valid() && lru->second.height == height &&
-                lru->second.width == width &&
-                lru->second.tensor.dtype() == lfs::core::DataType::Float16) {
-                recycled = std::move(lru->second.tensor);
-            }
-            edge_weight_cache_bytes_ -= std::min(edge_weight_cache_bytes_, lru->second.allocation_bytes);
-            edge_weight_cache_.erase(lru);
-        };
-
-        if (map_bytes > budget_bytes) {
-            if (for_edge_cache) {
-                while (!edge_weight_cache_.empty())
-                    evict_edge(false);
-                while (!thin_structure_cache_.empty() && thin_structure_cache_bytes_ > budget_bytes)
-                    evict_thin(false);
-            } else {
-                while (!thin_structure_cache_.empty())
-                    evict_thin(false);
-                while (!edge_weight_cache_.empty() && edge_weight_cache_bytes_ > budget_bytes)
-                    evict_edge(false);
-            }
-            return;
-        }
-
-        if (for_edge_cache) {
-            while (edge_weight_cache_.size() >= EDGE_WEIGHT_CACHE_MAX_ENTRIES)
-                evict_edge(true);
-        } else {
-            while (thin_structure_cache_.size() >= EDGE_WEIGHT_CACHE_MAX_ENTRIES)
-                evict_thin(true);
-        }
-
-        // Combined cap with 1:2 (thin:edge) fair share matching UInt8 vs Float16 per-pixel footprint.
-        const size_t thin_fair = budget_bytes / 3;
-        const size_t own_fair = for_edge_cache ? (budget_bytes - thin_fair) : thin_fair;
-        auto own_bytes = [&]() { return for_edge_cache ? edge_weight_cache_bytes_ : thin_structure_cache_bytes_; };
-        auto other_empty = [&]() { return for_edge_cache ? thin_structure_cache_.empty() : edge_weight_cache_.empty(); };
-        auto own_empty = [&]() { return for_edge_cache ? edge_weight_cache_.empty() : thin_structure_cache_.empty(); };
-
-        while (edge_weight_cache_bytes_ + thin_structure_cache_bytes_ > budget_bytes - map_bytes) {
-            if (!other_empty() && (own_empty() || own_bytes() + map_bytes <= own_fair)) {
-                if (for_edge_cache)
-                    evict_thin(false);
-                else
-                    evict_edge(false);
-            } else if (!own_empty()) {
-                if (for_edge_cache)
-                    evict_edge(true);
-                else
-                    evict_thin(true);
-            } else {
-                break;
-            }
-        }
-    }
-
     void Trainer::clear_thin_structure_cache() {
-        thin_structure_cache_.clear();
-        thin_structure_cache_bytes_ = 0;
-        thin_structure_cache_clock_ = 0;
+        thin_structure_last_key_ = {};
         thin_structure_workspace_ = {};
         thin_structure_map_buffer_ = {};
         thin_structure_weight_buffer_ = {};
@@ -7507,60 +7522,34 @@ namespace lfs::training {
                                       composite_target_alpha_,
                                       mask_mode,
                                       masked ? params_.optimization.mask_threshold : 0.0f,
-                                      masked && params_.optimization.invert_masks};
-        if (auto it = thin_structure_cache_.find(camera_uid);
-            it != thin_structure_cache_.end() && it->second.key == key &&
-            it->second.tensor.dtype() == DataType::UInt8) {
-            it->second.last_used = ++thin_structure_cache_clock_;
-            it->second.tensor.sync_to_stream(image.stream());
-            return it->second.tensor;
-        }
-        if (auto it = thin_structure_cache_.find(camera_uid); it != thin_structure_cache_.end()) {
-            thin_structure_cache_bytes_ -= std::min(thin_structure_cache_bytes_, it->second.allocation_bytes);
-            thin_structure_cache_.erase(it);
+                                      masked && params_.optimization.invert_masks,
+                                      image.data_ptr(),
+                                      masked ? photometric_mask.data_ptr() : nullptr};
+        if (thin_structure_last_key_ == key && thin_structure_map_buffer_.is_valid() &&
+            thin_structure_map_buffer_.dtype() == DataType::UInt8 &&
+            thin_structure_map_buffer_.shape() == TensorShape{height, width}) {
+            thin_structure_map_buffer_.sync_to_stream(image.stream());
+            return thin_structure_map_buffer_;
         }
 
-        const size_t map_bytes = height * width * sizeof(uint8_t);
-        const size_t budget_bytes = map_cache_budget_bytes();
-        const bool cacheable = map_bytes <= budget_bytes;
-        Tensor map;
-        evict_map_caches_for_entry(/*for_edge_cache=*/false, map_bytes, budget_bytes, height, width, map);
-
-        Tensor target;
-        if (cacheable) {
-            if (!map.is_valid()) {
-                map = Tensor::empty({height, width}, Device::CUDA, DataType::UInt8);
-            }
-            map.set_stream(image.stream());
-            target = map;
-        } else {
-            if (!thin_structure_map_buffer_.is_valid() ||
-                thin_structure_map_buffer_.shape() != TensorShape{height, width} ||
-                thin_structure_map_buffer_.dtype() != DataType::UInt8) {
-                thin_structure_map_buffer_ = Tensor::empty({height, width}, Device::CUDA, DataType::UInt8);
-            }
-            thin_structure_map_buffer_.set_stream(image.stream());
-            target = thin_structure_map_buffer_;
+        if (!thin_structure_map_buffer_.is_valid() ||
+            thin_structure_map_buffer_.shape() != TensorShape{height, width} ||
+            thin_structure_map_buffer_.dtype() != DataType::UInt8) {
+            thin_structure_map_buffer_ = Tensor::empty_exact({height, width}, DataType::UInt8);
         }
+        thin_structure_map_buffer_.set_stream(image.stream());
 
         if (masked)
-            kernels::ridge_structure_map(image, target, thin_structure_workspace_, photometric_mask, mask_mode);
+            kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_, photometric_mask, mask_mode);
         else
-            kernels::ridge_structure_map(image, target, thin_structure_workspace_);
+            kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_);
 
-        if (cacheable) {
-            thin_structure_cache_.insert_or_assign(
-                camera_uid,
-                ThinStructureCacheEntry{target, key, map_bytes, ++thin_structure_cache_clock_});
-            thin_structure_cache_bytes_ += map_bytes;
-        }
-        return target;
+        thin_structure_last_key_ = key;
+        return thin_structure_map_buffer_;
     }
 
     void Trainer::clearEdgeWeightCache() {
-        edge_weight_cache_.clear();
-        edge_weight_cache_bytes_ = 0;
-        edge_weight_cache_clock_ = 0;
+        edge_weight_last_key_ = {};
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
         edge_map_buffer_ = {};
@@ -7579,69 +7568,36 @@ namespace lfs::training {
 
         const size_t height = gt_image.shape()[1];
         const size_t width = gt_image.shape()[2];
-        LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(uint16_t),
+        LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(float),
                        "edge-weight map byte size overflow");
         const lfs::core::TensorShape map_shape{height, width};
-        const size_t map_bytes = height * width * sizeof(uint16_t);
         const cudaStream_t stream = gt_image.stream();
-
-        if (auto it = edge_weight_cache_.find(camera_uid);
-            it != edge_weight_cache_.end() &&
-            it->second.height == height && it->second.width == width &&
-            it->second.preprocessing_generation == edge_weight_preprocessing_generation_ &&
-            it->second.tensor.dtype() == lfs::core::DataType::Float16) {
-            it->second.last_used = ++edge_weight_cache_clock_;
-            it->second.tensor.sync_to_stream(stream);
-            return it->second.tensor;
-        }
-        if (auto it = edge_weight_cache_.find(camera_uid); it != edge_weight_cache_.end()) {
-            edge_weight_cache_bytes_ -= std::min(
-                edge_weight_cache_bytes_, it->second.allocation_bytes);
-            edge_weight_cache_.erase(it);
+        const bool masked = photometric_mask.is_valid() && photometric_mask.numel() > 0;
+        const EdgeWeightMapKey key{
+            camera_uid, height, width, edge_weight_preprocessing_generation_,
+            gt_image.data_ptr(), masked ? photometric_mask.data_ptr() : nullptr};
+        if (edge_weight_last_key_ == key && edge_map_buffer_.is_valid() &&
+            edge_map_buffer_.shape() == map_shape &&
+            edge_map_buffer_.dtype() == lfs::core::DataType::Float32) {
+            edge_map_buffer_.sync_to_stream(stream);
+            return edge_map_buffer_;
         }
 
-        const size_t budget_bytes = map_cache_budget_bytes();
-        const bool cacheable = map_bytes <= budget_bytes;
-        lfs::core::Tensor map;
-        evict_map_caches_for_entry(/*for_edge_cache=*/true, map_bytes, budget_bytes, height, width, map);
-
-        lfs::core::Tensor target;
-        if (cacheable) {
-            if (!map.is_valid()) {
-                // Pooled, not direct: evicting a map of another resolution would
-                // otherwise cudaFree, a device-wide sync that stalls every thread.
-                map = lfs::core::Tensor::empty(map_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float16);
-            }
-            map.set_stream(stream);
-            target = map;
-        } else {
-            if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
-                edge_map_buffer_.dtype() != lfs::core::DataType::Float32) {
-                edge_map_buffer_ = lfs::core::Tensor::empty_exact(map_shape, lfs::core::DataType::Float32);
-            }
-            edge_map_buffer_.set_stream(stream);
-            target = edge_map_buffer_;
+        if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
+            edge_map_buffer_.dtype() != lfs::core::DataType::Float32) {
+            edge_map_buffer_ = lfs::core::Tensor::empty_exact(map_shape, lfs::core::DataType::Float32);
         }
+        edge_map_buffer_.set_stream(stream);
 
         kernels::compute_edge_weight_map(
             gt_image, photometric_mask,
             params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore
                 ? kernels::MaskPhotoMode::SegmentAndIgnore
                 : kernels::MaskPhotoMode::BinaryGt0,
-            target, stream, cacheable ? &edge_map_buffer_ : nullptr);
+            edge_map_buffer_, stream, nullptr);
 
-        if (!cacheable) {
-            return target;
-        }
-        auto [it, inserted] = edge_weight_cache_.insert_or_assign(
-            camera_uid,
-            EdgeWeightCacheEntry{
-                target, height, width, map_bytes, edge_weight_preprocessing_generation_,
-                ++edge_weight_cache_clock_});
-        (void)it;
-        (void)inserted;
-        edge_weight_cache_bytes_ += map_bytes;
-        return target;
+        edge_weight_last_key_ = key;
+        return edge_map_buffer_;
     }
 
     lfs::core::Tensor Trainer::get_background_image_for_camera(int width, int height) {
@@ -7713,7 +7669,7 @@ namespace lfs::training {
         return resized;
     }
 
-    lfs::core::Tensor Trainer::get_random_background_for_camera(int width, int height, int iteration) {
+    lfs::core::Tensor Trainer::get_random_background_for_camera(int width, int height, int iteration, float power) {
         const lfs::core::TensorShape shape{3, static_cast<size_t>(height), static_cast<size_t>(width)};
 
         if (!random_bg_buffer_.is_valid() || random_bg_buffer_.shape() != shape) {
@@ -7724,7 +7680,8 @@ namespace lfs::training {
             random_bg_buffer_.ptr<float>(),
             height, width,
             static_cast<uint64_t>(iteration),
-            random_bg_buffer_.stream());
+            random_bg_buffer_.stream(),
+            power);
 
         return random_bg_buffer_;
     }
@@ -7753,6 +7710,10 @@ namespace lfs::training {
         snapshot->degree = degree;
         std::copy_n(src, std::min(count, snapshot->coeffs.size()), snapshot->coeffs.begin());
         snapshot->up_axis = skybox_->up_axis();
+        if (skybox_->cubemap_res() > 0 && !skybox_->is_closed_black() && skybox_->cubemap_values().is_valid()) {
+            snapshot->cubemap_res = skybox_->cubemap_res();
+            snapshot->cubemap_residual = skybox_->cubemap_residual_values();
+        }
         std::lock_guard lock(skybox_snapshot_mutex_);
         snapshot->revision = ++skybox_snapshot_revision_;
         skybox_snapshot_ = std::move(snapshot);
@@ -7766,19 +7727,17 @@ namespace lfs::training {
     std::optional<BackgroundSHMask> Trainer::skybox_segment_mask(
         lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt) {
         using lfs::core::param::MaskMode;
-        if (opt.mask_mode != MaskMode::Segment && opt.mask_mode != MaskMode::SegmentAndIgnore)
+        if (opt.mask_mode != MaskMode::Segment)
             return std::nullopt;
         if (!camera.has_mask() && !(opt.use_alpha_as_mask && camera.has_alpha()))
             return std::nullopt;
         auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                         ? pipelined_mask_
                         : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
-                                                   opt.invert_masks, opt.mask_threshold,
-                                                   opt.mask_mode != MaskMode::SegmentAndIgnore);
+                                                   opt.invert_masks, opt.mask_threshold, true);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
-        return BackgroundSHMask{.mask = std::move(mask),
-                                .segment_and_ignore = opt.mask_mode == MaskMode::SegmentAndIgnore};
+        return BackgroundSHMask{.mask = std::move(mask), .segment_and_ignore = false};
     }
 
     lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
@@ -8085,6 +8044,8 @@ namespace lfs::training {
                         bilateral_grid_->zero_grad();
                 }
 
+                edge_weight_last_key_ = {};
+                thin_structure_last_key_ = {};
                 lfs::core::Tensor* bg_ptr = nullptr;
                 {
                     nvtxRangePush("background_for_step");
@@ -8107,7 +8068,27 @@ namespace lfs::training {
                 } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Random) {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
-                    bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter);
+                    float bg_power = 1.0f;
+                    if (step_params.bg_match_luminance) {
+                        auto luma_it = camera_mean_luma_.find(cam->uid());
+                        if (luma_it == camera_mean_luma_.end()) {
+                            float luma = 0.5f;
+                            if (gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] >= 3) {
+                                const auto gt_luma_src =
+                                    gt_image.dtype() == lfs::core::DataType::UInt8
+                                        ? gt_image.to(lfs::core::DataType::Float32) / 255.0f
+                                        : gt_image;
+                                const auto ch_means = gt_luma_src.mean({1, 2}, false).cpu().to_vector();
+                                if (ch_means.size() >= 3) {
+                                    luma = 0.2126f * ch_means[0] + 0.7152f * ch_means[1] + 0.0722f * ch_means[2];
+                                }
+                            }
+                            luma = std::clamp(luma, 0.04f, 0.96f);
+                            luma_it = camera_mean_luma_.emplace(cam->uid(), luma).first;
+                        }
+                        bg_power = std::clamp(1.0f / luma_it->second - 1.0f, 0.05f, 20.0f);
+                    }
+                    bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter, bg_power);
                 } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                     LFS_VRAM_SCOPE("train.skybox_background");
                     LOG_VRAM_DIFF("train.skybox_background");
@@ -8115,10 +8096,10 @@ namespace lfs::training {
                     if (!rgba_solid_composite) {
                         skybox_mask = skybox_segment_mask(*cam, step_params);
                         auto& skybox = ensure_skybox();
-                        if (!skybox_mask && skybox.is_closed_black()) {
+                        closed_black_skybox = skybox.is_closed_black();
+                        if (!skybox_mask && closed_black_skybox) {
                             // Closed-scene skybox is mathematically invariant at [0, 0, 0]; pass solid black
                             // directly to avoid allocating and rendering a full-resolution [3, H, W] sky buffer.
-                            closed_black_skybox = true;
                             skybox_bg_buffer_ = {};
                             if (!skybox_black_bg_.is_valid()) {
                                 skybox_black_bg_ = lfs::core::Tensor::zeros(
@@ -8177,6 +8158,8 @@ namespace lfs::training {
                                 ? calibration_correction_.get()
                                 : nullptr;
                 int tiles_processed = 0;
+                bool normal_grid_step_pending = false;
+                cudaStream_t normal_grid_stream = nullptr;
                 const bool in_sparsification = get_active_sparsify_steps() > 0 &&
                                                iter > get_sparsity_boundary_iteration();
 
@@ -8371,6 +8354,20 @@ namespace lfs::training {
                             iter < static_cast<int>(step_params.stop_refine)
                         ? step_params.gut_vis_opacity_entropy_reg * vis_ramp
                         : 0.0f;
+                const bool has_segment_sky_mask =
+                    (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
+                     step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
+                    (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
+                const float gut_sky_nullspace_weight =
+                    run_gut_gaussian_backward && !in_popspa && !in_sparsification &&
+                            core::param::is_mrnf_strategy(step_params.strategy) &&
+                            !step_params.colors_only &&
+                            iter < static_cast<int>(step_params.stop_refine) &&
+                            !has_segment_sky_mask &&
+                            skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
+                            skybox_->values().is_valid()
+                        ? step_params.sky_nullspace_reg * vis_ramp
+                        : 0.0f;
                 lfs::core::Tensor gut_view_compensation;
                 if (gut_visible_opacity_weight > 0.0f && step_params.mip_filter) {
                     const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
@@ -8484,7 +8481,8 @@ namespace lfs::training {
                             if (vis_ramp > 0.0f) {
                                 fused_extra_gradients.vis_opacity_entropy_reg_weight =
                                     step_params.vis_opacity_entropy_reg * vis_ramp;
-                                if (skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
+                                if (!has_segment_sky_mask && skybox_learns && skybox_ &&
+                                    step_params.sky_nullspace_reg > 0.0f &&
                                     skybox_->values().is_valid()) {
                                     fused_extra_gradients.sky_nullspace_reg_weight =
                                         step_params.sky_nullspace_reg * vis_ramp;
@@ -8844,8 +8842,8 @@ namespace lfs::training {
                             fast_ctx->release_forward_context();
                             fast_ctx.reset();
                         } else if (gsplat_ctx) {
-                            // Isect/flatten ids belong to the TLS VMM cache, not
-                            // the context; only end the arena frame here.
+                            // Isect/flatten ids live in the phase arena prefix;
+                            // ending the arena frame releases them.
                             auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
                             gsplat_ctx->isect_ids_ptr = nullptr;
                             gsplat_ctx->isect_keys32_ptr = nullptr;
@@ -8867,11 +8865,13 @@ namespace lfs::training {
                     auto prepare_target = [&](const core::Tensor& rendered, core::Tensor& mask, bool use_mask) {
                         const float gain = fit ? std::max(step_params.thin_structure_weight, step_params.densify_structure_weight)
                                                : step_params.thin_structure_weight;
-                        const bool borrow_ridge_scratch = fast_ctx.has_value() && loss_step_scratch_;
+                        const bool borrow_ridge_scratch =
+                            (fast_ctx.has_value() || gsplat_ctx.has_value()) && loss_step_scratch_;
                         if (borrow_ridge_scratch) {
-                            thin_structure_workspace_.bind_step_scratch(
-                                loss_step_scratch_,
-                                fast_lfs::rasterization::loss_phase_available_bytes(fast_ctx->forward_ctx));
+                            const size_t avail =
+                                fast_ctx ? fast_lfs::rasterization::loss_phase_available_bytes(fast_ctx->forward_ctx)
+                                         : gsplat_loss_phase_available_bytes(*gsplat_ctx);
+                            thin_structure_workspace_.bind_step_scratch(loss_step_scratch_, avail);
                         }
                         auto structure = get_thin_structure_map(cam->uid(), stable_gt, gain,
                                                                 use_mask && step_params.mask_mode != core::param::MaskMode::AlphaConsistent ? mask : core::Tensor{});
@@ -8879,7 +8879,9 @@ namespace lfs::training {
                             thin_structure_workspace_.release_step_scratch();
                             // Ridge horizontal bands are dead once `structure` is written; rewind
                             // the phase arena so photometric_loss_ reuses the same sort scratch.
-                            loss_step_scratch_ = fast_lfs::rasterization::begin_loss_phase(fast_ctx->forward_ctx);
+                            loss_step_scratch_ =
+                                fast_ctx ? fast_lfs::rasterization::begin_loss_phase(fast_ctx->forward_ctx)
+                                         : begin_gsplat_loss_phase(*gsplat_ctx);
                             photometric_loss_.arena().bind_step_scratch(loss_step_scratch_);
                         }
                         if (!fit)
@@ -9264,8 +9266,8 @@ namespace lfs::training {
                                 nvtxRangePop();
                             }
                             // Final tonemapping: clamp to [0, 1] for loss computation.
-                            // skip when PPISP is active — CRF already clamps.
-                            if (!ppisp_on) {
+                            // Skip when PPISP applies its clamping CRF.
+                            if (!ppisp_on || !ppisp_->train_crf()) {
                                 clamp_corrected();
                             }
                             if (grid_on || ppisp_on)
@@ -9361,6 +9363,7 @@ namespace lfs::training {
                                 : lfs::core::Tensor{};
                         const bool used_masked_fused =
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
+                             step_params.loss_saturation_threshold > 0.0f ||
                              diffuse_sidecar.is_valid() ||
                              (use_mask &&
                               (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
@@ -9384,10 +9387,43 @@ namespace lfs::training {
                                 }
                             }
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
-                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.is_valid()) {
+                            lfs::core::Tensor photometric_roi_weight = roi_weight;
+                            if (step_params.loss_saturation_threshold > 0.0f &&
+                                corrected_image.is_valid() && gt_tile.is_valid() &&
+                                corrected_image.dtype() == lfs::core::DataType::Float32 &&
+                                (gt_tile.dtype() == lfs::core::DataType::Float32 ||
+                                 gt_tile.dtype() == lfs::core::DataType::UInt8) &&
+                                corrected_image.shape() == gt_tile.shape() && corrected_image.ndim() == 3) {
+                                const auto gt_sat =
+                                    gt_tile.dtype() == lfs::core::DataType::UInt8
+                                        ? gt_tile.to(lfs::core::DataType::Float32) / 255.0f
+                                        : gt_tile;
+                                const int sat_h = static_cast<int>(corrected_image.shape()[1]);
+                                const int sat_w = static_cast<int>(corrected_image.shape()[2]);
+                                const lfs::core::TensorShape sat_shape{static_cast<size_t>(sat_h), static_cast<size_t>(sat_w)};
+                                if (!sat_mask_buffer_.is_valid() || sat_mask_buffer_.shape() != sat_shape) {
+                                    sat_mask_buffer_ = lfs::core::Tensor::empty(
+                                        sat_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                                }
+                                const cudaStream_t sat_stream = corrected_image.stream();
+                                sat_mask_buffer_.set_stream(sat_stream);
+                                if (roi_weight.is_valid())
+                                    roi_weight.sync_to_stream(sat_stream);
+                                gt_sat.sync_to_stream(sat_stream);
+                                kernels::launch_apply_saturation_mask(
+                                    corrected_image.ptr<float>(),
+                                    gt_sat.ptr<float>(),
+                                    roi_weight.is_valid() ? roi_weight.ptr<float>() : nullptr,
+                                    sat_mask_buffer_.ptr<float>(),
+                                    sat_h, sat_w,
+                                    step_params.loss_saturation_threshold,
+                                    sat_stream);
+                                photometric_roi_weight = sat_mask_buffer_;
+                            }
+                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid() || diffuse_sidecar.is_valid()) {
 
                                 auto result = compute_photometric_loss_with_mask(
-                                    corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
+                                    corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
                                     diffuse_sidecar);
                                 if (!result) {
@@ -9504,8 +9540,8 @@ namespace lfs::training {
                                             render_h, render_w, depth_stream);
                                     } else if (target_depth.shape()[0] != rendered_depth.shape()[0] ||
                                                target_depth.shape()[1] != rendered_depth.shape()[1]) {
-                                        target_depth = lfs::core::lanczos_resize_grayscale(
-                                            target_depth, render_h, render_w, 2, depth_stream);
+                                        target_depth = lfs::core::fit_depth_prior(
+                                            target_depth, render_h, render_w, render_h, render_w, depth_stream);
                                     }
                                 }
 
@@ -9709,8 +9745,8 @@ namespace lfs::training {
                                 } else if (target_normal.ndim() == 3 &&
                                            (target_normal.shape()[1] != rendered_normal.shape()[1] ||
                                             target_normal.shape()[2] != rendered_normal.shape()[2])) {
-                                    target_normal = lfs::core::lanczos_resize_float_chw(
-                                        target_normal, render_h, render_w, 2, normal_stream);
+                                    target_normal = lfs::core::fit_normal_prior(
+                                        target_normal, render_h, render_w, render_h, render_w, normal_stream);
                                 }
 
                                 const bool normal_shape_matches =
@@ -9748,6 +9784,24 @@ namespace lfs::training {
                                         }
                                         normal_loss_partials_.set_stream(normal_stream);
 
+                                        lfs::core::Tensor raw_normal_for_grid;
+                                        const bool use_normal_grid_step =
+                                            normal_bilateral_grid_ && step_params.use_normal_bilateral_grid &&
+                                            cam->uid() >= 0 && cam->uid() < normal_bilateral_grid_->num_views();
+                                        float* normal_target_grad_ptr = nullptr;
+                                        if (use_normal_grid_step) {
+                                            raw_normal_for_grid = target_normal;
+                                            target_normal = normal_bilateral_grid_->apply(
+                                                raw_normal_for_grid, cam->uid(), normal_stream);
+                                            if (!normal_target_grad_.is_valid() ||
+                                                normal_target_grad_.shape() != rendered_normal.shape()) {
+                                                normal_target_grad_ = lfs::core::Tensor::empty(
+                                                    rendered_normal.shape(), lfs::core::Device::CUDA);
+                                            }
+                                            normal_target_grad_.set_stream(normal_stream);
+                                            normal_target_grad_ptr = normal_target_grad_.ptr<float>();
+                                        }
+
                                         lfs::core::pin_operands({&rendered_normal, &rendered_alpha, &target_normal});
                                         lfs::training::kernels::launch_normal_loss(
                                             rendered_normal.ptr<float>(),
@@ -9760,7 +9814,15 @@ namespace lfs::training {
                                             render_h,
                                             normal_loss_weight_now,
                                             normal_stream,
-                                            normal_pixel_weight);
+                                            normal_pixel_weight,
+                                            normal_target_grad_ptr);
+                                        if (use_normal_grid_step) {
+                                            normal_bilateral_grid_->zero_grad(normal_stream);
+                                            normal_bilateral_grid_->backward(
+                                                raw_normal_for_grid, normal_target_grad_, cam->uid(), normal_stream);
+                                            normal_grid_step_pending = true;
+                                            normal_grid_stream = normal_stream;
+                                        }
                                         tile_grad_normal = normal_loss_grad_;
                                         tile_loss = tile_loss + normal_loss_scalar_;
                                     }
@@ -10376,7 +10438,26 @@ namespace lfs::training {
                             nvtxRangePush("skybox_backward");
                             LFS_VRAM_SCOPE("train.skybox_background.backward");
                             LOG_VRAM_DIFF("train.skybox_background.backward");
-                            skybox_->backward(*cam, raster_grad, output.alpha, skybox_mask ? &*skybox_mask : nullptr);
+                            if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore &&
+                                use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
+                                lfs::core::Tensor sky_target = gt_tile;
+                                if (ppisp_on && ppisp_->is_known_frame(cam->uid()) &&
+                                    ppisp_->is_known_camera(cam->camera_id())) {
+                                    const cudaStream_t sky_stream = lfs::core::getCurrentCUDAStream();
+                                    lfs::core::Tensor gt_f32 =
+                                        gt_tile.dtype() == lfs::core::DataType::UInt8
+                                            ? (gt_tile.to(lfs::core::DataType::Float32) * (1.0f / 255.0f))
+                                            : (gt_tile.is_contiguous() ? gt_tile : gt_tile.contiguous());
+                                    gt_f32.sync_to_stream(sky_stream);
+                                    sky_target = ppisp_->invert(gt_f32, cam->camera_id(), cam->uid(), sky_stream);
+                                    sky_target.set_stream(sky_stream);
+                                }
+                                const int erode_radius = (std::min(cam->image_width(), cam->image_height()) >= 64) ? 2 : 0;
+                                skybox_->backward_segment_and_ignore(*cam, sky_target, mask_tile, 1.0f, erode_radius);
+                            } else {
+                                skybox_->backward(*cam, raster_grad, output.alpha,
+                                                  skybox_mask ? &*skybox_mask : nullptr);
+                            }
                             skybox_grad_accumulated = true;
                             nvtxRangePop();
                         }
@@ -10395,8 +10476,10 @@ namespace lfs::training {
                                     gut_view_compensation.sync_to_stream(gsplat_ctx->stream);
                                     kernels::capture_gut_mip_compensation(
                                         gsplat_ctx->radii_ptr, gsplat_ctx->compensations_ptr,
-                                        gut_view_compensation.ptr<float>(), gut_view_compensation.numel(),
-                                        gsplat_ctx->stream);
+                                        gut_view_compensation.ptr<float>(),
+                                        gsplat_ctx->vis_gids_ptr ? gsplat_ctx->nnz : gut_view_compensation.numel(),
+                                        gsplat_ctx->stream,
+                                        gsplat_ctx->vis_gids_ptr);
                                     gut_view_compensation.set_stream(gsplat_ctx->stream);
                                 }
                                 tile_context_guard.release();
@@ -10405,6 +10488,12 @@ namespace lfs::training {
                                         strategy_->get_model().get_active_sh_degree() > 0
                                             ? step_params.sh_rest_reg
                                             : 0.0f);
+                                    gaussian_optimizer.set_gut_sh0_fusion(
+                                        step_params.dc_reg == 0.0f || !is_loss_readback_iteration(iter),
+                                        step_params.dc_reg,
+                                        cached_dc_max_rgb_);
+                                } else {
+                                    gaussian_optimizer.set_gut_sh0_fusion(false, 0.0f, 1.0f);
                                 }
                                 gsplat_rasterize_backward(*gsplat_ctx, raster_grad, grad_alpha,
                                                           strategy_->get_model(), gaussian_optimizer,
@@ -10612,7 +10701,7 @@ namespace lfs::training {
                         // GUT's backward leaves plain optimizer gradients: add the per-splat terms FastGS fuses.
                         auto& model = strategy_->get_model();
                         const int n = static_cast<int>(model.size());
-                        if (gut_visible_opacity_weight > 0.0f && n > 0) {
+                        if ((gut_visible_opacity_weight > 0.0f || gut_sky_nullspace_weight > 0.0f) && n > 0) {
                             // Read the combined view coverage before MRNF folds and clears it.
                             const auto* coverage = model.densification_rows(n).weight;
                             const float img_w = static_cast<float>(cam->image_width());
@@ -10620,9 +10709,12 @@ namespace lfs::training {
                             const float inv_image_area =
                                 (img_w > 0.0f && img_h > 0.0f) ? (1.0f / (img_w * img_h)) : 0.0f;
                             if (coverage && inv_image_area > 0.0f) {
-                                if (iter == kVisRegStartIter + 1)
+                                if (gut_visible_opacity_weight > 0.0f && iter == kVisRegStartIter + 1)
                                     LOG_INFO("GUT visible opacity regularization active (target weight {:.3g})",
                                              step_params.gut_vis_opacity_entropy_reg);
+                                if (gut_sky_nullspace_weight > 0.0f && iter == kVisRegStartIter + 1)
+                                    LOG_INFO("GUT sky-nullspace regularization active (target weight {:.3g})",
+                                             step_params.sky_nullspace_reg);
                                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                                 auto& opacity_grad = gaussian_optimizer.get_grad(ParamType::Opacity);
                                 model.opacity_raw().sync_to_stream(stream);
@@ -10630,11 +10722,33 @@ namespace lfs::training {
                                 if (gut_view_compensation.is_valid())
                                     gut_view_compensation.sync_to_stream(stream);
                                 opacity_grad.sync_to_stream(stream);
+                                kernels::GutSkyNullspaceRegularization sky_reg;
+                                if (gut_sky_nullspace_weight > 0.0f && model.means().is_valid() &&
+                                    model.sh0().is_valid() && cam->cam_position().is_valid()) {
+                                    auto& sh0 = model.sh0();
+                                    model.means().sync_to_stream(stream);
+                                    sh0.sync_to_stream(stream);
+                                    cam->cam_position().sync_to_stream(stream);
+                                    skybox_->values().sync_to_stream(stream);
+                                    const auto& sky_up = skybox_->up_axis();
+                                    sky_reg = {
+                                        .means = model.means().ptr<float>(),
+                                        .sh0 = sh0.ptr<float>(),
+                                        .sh0_stride = static_cast<int>(sh0.numel() / static_cast<size_t>(n)),
+                                        .cam_position = cam->cam_position_ptr(),
+                                        .sky_sh_coeffs = skybox_->values().ptr<float>(),
+                                        .sky_sh_degree = skybox_->degree(),
+                                        .sky_up_x = sky_up[0],
+                                        .sky_up_y = sky_up[1],
+                                        .sky_up_z = sky_up[2],
+                                        .weight = gut_sky_nullspace_weight,
+                                    };
+                                }
                                 kernels::launch_gut_visible_opacity_regularization(
                                     model.opacity_raw().ptr<float>(), coverage,
                                     gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
                                     opacity_grad.ptr<float>(), n, gut_visible_opacity_weight,
-                                    inv_image_area, stream);
+                                    inv_image_area, stream, sky_reg);
                                 opacity_grad.set_stream(stream);
                             }
                         }
@@ -10672,15 +10786,19 @@ namespace lfs::training {
                                     fused_dc_reg_loss_gpu = device_scalar(fused_dc_reg_loss_);
                                 auto& sh0 = model.sh0();
                                 auto& scaling_grad = gaussian_optimizer.get_grad(ParamType::Scaling);
-                                auto& sh0_grad = gaussian_optimizer.get_grad(ParamType::Sh0);
                                 const cudaStream_t reg_stream = lfs::core::getCurrentCUDAStream();
                                 scaling_grad.sync_to_stream(reg_stream);
-                                sh0_grad.sync_to_stream(reg_stream);
+                                float* sh0_grad_ptr = nullptr;
+                                if (dc_weight > 0.0f) {
+                                    auto& sh0_grad = gaussian_optimizer.get_grad(ParamType::Sh0);
+                                    sh0_grad.sync_to_stream(reg_stream);
+                                    sh0_grad_ptr = sh0_grad.ptr<float>();
+                                }
                                 lfs::training::kernels::launch_gut_param_regularization(
                                     model.scaling_raw().ptr<float>(),
                                     scaling_grad.ptr<float>(),
                                     sh0.ptr<float>(),
-                                    sh0_grad.ptr<float>(),
+                                    sh0_grad_ptr,
                                     static_cast<int>(sh0.numel() / static_cast<size_t>(n)), n,
                                     erank_weight, dc_weight,
                                     erank_weight > 0.0f ? fused_erank_reg_loss_gpu.ptr<float>() : nullptr,
@@ -10743,6 +10861,11 @@ namespace lfs::training {
                         std::unique_lock render_lock(render_mutex_);
                         pose_refinement_->commit();
                         LOG_INFO("{}", pose_refinement_->summary(iter));
+                    }
+
+                    if (!in_popspa && normal_grid_step_pending && normal_bilateral_grid_) {
+                        normal_bilateral_grid_->step_view(
+                            cam->uid(), step_params.normal_bilateral_grid_tv_weight, normal_grid_stream);
                     }
 
                     if (!in_popspa && bilateral_grid_ && step_params.bilateral_grid_active()) {
@@ -10963,7 +11086,9 @@ namespace lfs::training {
                             } else {
                                 strategy_->step(iter);
                                 if (step_params.gut) {
+                                    gaussian_optimizer.release_grad(ParamType::Sh0);
                                     gaussian_optimizer.release_grad(ParamType::ShN);
+                                    gaussian_optimizer.release_grad(ParamType::SbParams);
                                 }
                                 if (skybox_grad_accumulated && skybox_) {
                                     nvtxRangePush("skybox_step");
@@ -11784,13 +11909,13 @@ namespace lfs::training {
                 if (auto refreshed = refresh_masks_from_dataset(); !refreshed) {
                     LOG_WARN("Mask refresh before training run reported: {}", refreshed.error().user_message());
                 }
+                const bool is_seg_ignore = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
                 aux_pipeline_config.fill_masked_rgb = true;
-                aux_pipeline_config.mask_keep_high_band = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-                aux_pipeline_config.invert_masks = params_.optimization.invert_masks;
-                aux_pipeline_config.mask_threshold = params_.optimization.mask_threshold;
-                if (params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
-                    aux_pipeline_config.mask_threshold = 0.0f;
-                }
+                aux_pipeline_config.mask_keep_high_band = is_seg_ignore;
+                aux_pipeline_config.mask_keep_segment_band =
+                    is_seg_ignore && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox;
+                aux_pipeline_config.invert_masks = is_seg_ignore ? false : params_.optimization.invert_masks;
+                aux_pipeline_config.mask_threshold = is_seg_ignore ? 0.0f : params_.optimization.mask_threshold;
                 if (params_.optimization.use_alpha_as_mask && alpha_available) {
                     aux_pipeline_config.use_alpha_as_mask = true;
                     aux_pipeline_config.load_masks = true;

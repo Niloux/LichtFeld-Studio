@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <cooperative_groups.h>
+#include <cub/cub.cuh>
 #include <cuda_runtime.h>
 #include <new>
+#include <stdexcept>
 
 #include "Cameras.cuh"
 #include "Common.h"
@@ -79,10 +81,13 @@ namespace gsplat_lfs {
         using Type = ThinPrismFisheyeCameraModel<>;
     };
 
-    template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter>
+    template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter, bool kCullOnly>
     __global__ void projection_ut_3dgs_fused_kernel(
         const uint32_t C,
         const uint32_t N,
+        const uint32_t count,
+        const int32_t* __restrict__ vis_gids,  // [count] or nullptr for dense
+        const bool calc_mip,
         const scalar_t* __restrict__ means,     // [N, 3]
         const scalar_t* __restrict__ quats,     // [N, 4]
         const scalar_t* __restrict__ scales,    // [N, 3]
@@ -103,17 +108,18 @@ namespace gsplat_lfs {
         const scalar_t* __restrict__ tangential_coeffs, // [C, 2] optional
         const scalar_t* __restrict__ thin_prism_coeffs, // [C, 2] optional
         // outputs
-        int32_t* __restrict__ radii,          // [C, N, 2]
-        scalar_t* __restrict__ means2d,       // [C, N, 2]
-        scalar_t* __restrict__ depths,        // [C, N]
-        scalar_t* __restrict__ conics,        // [C, N, 3]
-        scalar_t* __restrict__ compensations, // [C, N] optional
-        scalar_t* __restrict__ dilations      // [C, N] optional: mip filter on, world variance added to s^2
+        uint8_t* __restrict__ vis_mask,       // [count] when kCullOnly
+        int32_t* __restrict__ radii,          // [C, N, 2] or [count, 2]
+        scalar_t* __restrict__ means2d,       // [C, N, 2] or [count, 2]
+        scalar_t* __restrict__ depths,        // [C, N] or [count]
+        scalar_t* __restrict__ conics,        // [C, N, 3] or [count, 3]
+        scalar_t* __restrict__ compensations, // [C, N] or [count] optional
+        scalar_t* __restrict__ dilations      // [C, N] or [count] optional: mip filter on, world variance added to s^2
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
-        const uint32_t cid = blockIdx.y;
-        const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+        const uint32_t cid = (vis_gids != nullptr) ? 0u : blockIdx.y;
+        const uint32_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
 
         __shared__ alignas(RollingShutterParameters) unsigned char s_rs_storage[sizeof(RollingShutterParameters)];
         __shared__ alignas(ShutterPose) unsigned char s_pose_storage[sizeof(ShutterPose)];
@@ -193,15 +199,23 @@ namespace gsplat_lfs {
         }
         __syncthreads();
 
-        if (gid >= N) {
+        if (out_idx >= count) {
             return;
         }
-        const uint32_t idx = cid * N + gid;
+        const uint32_t gid = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[out_idx]) : out_idx;
+        const uint32_t idx = (vis_gids != nullptr) ? out_idx : (cid * N + gid);
+        auto write_culled = [&]() {
+            if constexpr (kCullOnly) {
+                vis_mask[idx] = 0u;
+            } else {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+            }
+        };
 
         // Mip compensation is always <= 1, so raw opacity below ALPHA_THRESHOLD can never survive.
         if (opacities != nullptr && activated_opacity(opacities[gid]) < ALPHA_THRESHOLD) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
+            write_culled();
             return;
         }
 
@@ -227,14 +241,13 @@ namespace gsplat_lfs {
             (kCamTag == UtCameraTag::PERFECT_PINHOLE || kCamTag == UtCameraTag::OPENCV_PINHOLE);
         const float depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
         if (depth < near_plane || depth > far_plane) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
+            write_culled();
             return;
         }
 
         // projection using unscented transform
         glm::fmat2 J(0.f); // mip filter: pixels per world unit at the splat
-        if (dilations != nullptr) {
+        if (calc_mip) {
             J = view_plane_jacobian(camera_model, rs_params, ut_params.in_image_margin_factor, mean, mean_c, shutter_pose.q);
         }
         ImageGaussianReturn image_gaussian_return = world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
@@ -248,8 +261,7 @@ namespace gsplat_lfs {
         glm::fmat2 covar2d = image_gaussian_return.covariance;
         const bool valid_ut = image_gaussian_return.valid;
         if (!valid_ut) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
+            write_culled();
             return;
         }
 
@@ -257,7 +269,7 @@ namespace gsplat_lfs {
         // splat. The ray kernels add it to every squared scale; the bounds take its largest image eigenvalue.
         float sigma2 = 0.f;
         float blur = eps2d;
-        if (dilations != nullptr) {
+        if (calc_mip) {
             const float det_J = J[0][0] * J[1][1] - J[1][0] * J[0][1];
             const float variance = eps2d / fabsf(det_J);
             if (isfinite(variance)) {
@@ -271,15 +283,14 @@ namespace gsplat_lfs {
         float compensation;
         float det = add_blur(blur, covar2d, compensation);
         if (det <= 0.f) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
+            write_culled();
             return;
         }
 
         // compute the inverse of the 2d covariance
         mat2 covar2d_inv = glm::inverse(covar2d);
 
-        if (dilations != nullptr) {
+        if (calc_mip) {
             const vec3 view_dir = glm::rotate(glm::inverse(shutter_pose.q), glm::normalize(mean_c));
             compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2);
         }
@@ -289,8 +300,7 @@ namespace gsplat_lfs {
             float opacity = activated_opacity(opacities[gid]);
             opacity *= compensation;
             if (opacity < ALPHA_THRESHOLD) {
-                radii[idx * 2] = 0;
-                radii[idx * 2 + 1] = 0;
+                write_culled();
                 return;
             }
             // Compute opacity-aware bounding box.
@@ -308,34 +318,216 @@ namespace gsplat_lfs {
         float radius_y = ceilf(min(extend * sqrtf(covar2d[1][1]), r1));
 
         if (radius_x <= radius_clip && radius_y <= radius_clip) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
+            write_culled();
             return;
         }
 
         // mask out gaussians outside the image region
         if (mean2d.x + radius_x <= 0 || mean2d.x - radius_x >= image_width ||
             mean2d.y + radius_y <= 0 || mean2d.y - radius_y >= image_height) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
+            write_culled();
             return;
         }
 
         // write to outputs
-        radii[idx * 2] = (int32_t)radius_x;
-        radii[idx * 2 + 1] = (int32_t)radius_y;
-        means2d[idx * 2] = mean2d.x;
-        means2d[idx * 2 + 1] = mean2d.y;
-        depths[idx] = depth;
-        conics[idx * 3] = covar2d_inv[0][0];
-        conics[idx * 3 + 1] = covar2d_inv[0][1];
-        conics[idx * 3 + 2] = covar2d_inv[1][1];
-        if (compensations != nullptr) {
-            compensations[idx] = compensation;
+        if constexpr (kCullOnly) {
+            vis_mask[idx] = 1u;
+        } else {
+            radii[idx * 2] = (int32_t)radius_x;
+            radii[idx * 2 + 1] = (int32_t)radius_y;
+            means2d[idx * 2] = mean2d.x;
+            means2d[idx * 2 + 1] = mean2d.y;
+            depths[idx] = depth;
+            conics[idx * 3] = covar2d_inv[0][0];
+            conics[idx * 3 + 1] = covar2d_inv[0][1];
+            conics[idx * 3 + 2] = covar2d_inv[1][1];
+            if (compensations != nullptr) {
+                compensations[idx] = compensation;
+            }
+            if (dilations != nullptr) {
+                dilations[idx] = sigma2;
+            }
         }
-        if (dilations != nullptr) {
-            dilations[idx] = sigma2;
+    }
+
+    namespace {
+        template <bool kCullOnly>
+        void launch_projection_ut_dispatch(
+            const float* means,
+            const float* quats,
+            const float* scales,
+            const float* opacities,
+            const float* viewmats0,
+            const float* viewmats1,
+            const float* Ks,
+            uint32_t N,
+            uint32_t C,
+            uint32_t count,
+            const int32_t* vis_gids,
+            bool calc_mip,
+            uint32_t image_width,
+            uint32_t image_height,
+            float eps2d,
+            float near_plane,
+            float far_plane,
+            float radius_clip,
+            CameraModelType camera_model,
+            const UnscentedTransformParameters& ut_params,
+            ShutterType rs_type,
+            const float* radial_coeffs,
+            const float* tangential_coeffs,
+            const float* thin_prism_coeffs,
+            uint8_t* vis_mask,
+            int32_t* radii,
+            float* means2d,
+            float* depths,
+            float* conics,
+            float* compensations,
+            float* dilations,
+            cudaStream_t stream) {
+            if (count == 0 || C == 0) {
+                return;
+            }
+            dim3 threads(256);
+            dim3 grid((count + threads.x - 1) / threads.x, C);
+            const bool rolling = (rs_type != ShutterType::GLOBAL && viewmats1 != nullptr);
+            auto launch_cam = [&]<UtCameraTag kCamTag, bool kRolling>() {
+                projection_ut_3dgs_fused_kernel<float, kCamTag, kRolling, kCullOnly>
+                    <<<grid, threads, 0, stream>>>(
+                        C, N, count, vis_gids, calc_mip,
+                        means, quats, scales, opacities,
+                        viewmats0, viewmats1, Ks,
+                        image_width, image_height,
+                        eps2d, near_plane, far_plane, radius_clip,
+                        ut_params, rs_type,
+                        radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                        vis_mask, radii, means2d, depths, conics, compensations, dilations);
+                if constexpr (kCullOnly) {
+                    LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.projection_ut_3dgs_cull");
+                } else {
+                    LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.projection_ut_3dgs_fused");
+                }
+            };
+            auto dispatch_cam = [&]<UtCameraTag kCamTag>() {
+                if (rolling)
+                    launch_cam.template operator()<kCamTag, true>();
+                else
+                    launch_cam.template operator()<kCamTag, false>();
+            };
+            if (camera_model == CameraModelType::PINHOLE) {
+                if (radial_coeffs == nullptr && tangential_coeffs == nullptr && thin_prism_coeffs == nullptr)
+                    dispatch_cam.template operator()<UtCameraTag::PERFECT_PINHOLE>();
+                else
+                    dispatch_cam.template operator()<UtCameraTag::OPENCV_PINHOLE>();
+            } else if (camera_model == CameraModelType::FISHEYE) {
+                dispatch_cam.template operator()<UtCameraTag::FISHEYE>();
+            } else if (camera_model == CameraModelType::EQUIRECTANGULAR) {
+                dispatch_cam.template operator()<UtCameraTag::EQUIRECTANGULAR>();
+            } else if (camera_model == CameraModelType::THIN_PRISM_FISHEYE) {
+                dispatch_cam.template operator()<UtCameraTag::THIN_PRISM_FISHEYE>();
+            } else {
+                assert(false);
+            }
         }
+
+        __global__ void scatter_gid_to_vis_kernel(
+            const int32_t* __restrict__ vis_gids,
+            const uint32_t nnz,
+            int32_t* __restrict__ gid_to_vis) {
+            const uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
+            if (vid >= nnz) {
+                return;
+            }
+            gid_to_vis[vis_gids[vid]] = static_cast<int32_t>(vid);
+        }
+    } // namespace
+
+    size_t query_vis_select_workspace_bytes(uint32_t N, cudaStream_t stream) {
+        if (N == 0) {
+            return 0;
+        }
+        size_t temp_bytes = 0;
+        cub::CountingInputIterator<int32_t> counting(0);
+        LFS_CUDA_CHECK_MSG(
+            cub::DeviceSelect::Flagged(
+                nullptr, temp_bytes, counting, static_cast<const uint8_t*>(nullptr),
+                static_cast<int32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+                static_cast<int64_t>(N), stream),
+            "cub::DeviceSelect::Flagged workspace query");
+        return temp_bytes;
+    }
+
+    void projection_ut_3dgs_cull_and_select(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* opacities,
+        const float* viewmats0,
+        const float* viewmats1,
+        const float* Ks,
+        uint32_t N,
+        uint32_t image_width,
+        uint32_t image_height,
+        float eps2d,
+        float near_plane,
+        float far_plane,
+        float radius_clip,
+        bool calc_compensations,
+        CameraModelType camera_model,
+        const UnscentedTransformParameters& ut_params,
+        ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs,
+        uint8_t* vis_mask,
+        int32_t* vis_gids_out,
+        uint32_t* d_nnz_out,
+        void* cub_ws,
+        size_t cub_ws_bytes,
+        cudaStream_t stream) {
+        LFS_CUDA_CHECK_MSG(
+            cudaMemsetAsync(d_nnz_out, 0, sizeof(uint32_t), stream),
+            "gsplat vis select zero nnz");
+        if (N == 0) {
+            return;
+        }
+        launch_projection_ut_dispatch<true>(
+            means, quats, scales, opacities,
+            viewmats0, viewmats1, Ks,
+            N, 1u, N, nullptr, calc_compensations,
+            image_width, image_height,
+            eps2d, near_plane, far_plane, radius_clip,
+            camera_model, ut_params, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+            vis_mask, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            stream);
+        cub::CountingInputIterator<int32_t> counting(0);
+        size_t storage_bytes = cub_ws_bytes;
+        LFS_CUDA_CHECK_MSG(
+            cub::DeviceSelect::Flagged(
+                cub_ws, storage_bytes, counting, vis_mask,
+                vis_gids_out, d_nnz_out, static_cast<int64_t>(N), stream),
+            "cub::DeviceSelect::Flagged");
+    }
+
+    void launch_scatter_gid_to_vis(
+        const int32_t* vis_gids,
+        uint32_t nnz,
+        uint32_t N,
+        int32_t* gid_to_vis,
+        cudaStream_t stream) {
+        if (N == 0 || gid_to_vis == nullptr) {
+            return;
+        }
+        LFS_CUDA_CHECK_MSG(
+            cudaMemsetAsync(gid_to_vis, 0xff, static_cast<size_t>(N) * sizeof(int32_t), stream),
+            "gsplat scatter_gid_to_vis fill -1");
+        if (nnz == 0 || vis_gids == nullptr) {
+            return;
+        }
+        const uint32_t blocks = (nnz + 255u) / 256u;
+        scatter_gid_to_vis_kernel<<<blocks, 256, 0, stream>>>(vis_gids, nnz, gid_to_vis);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.scatter_gid_to_vis");
     }
 
     void launch_projection_ut_3dgs_fused_kernel(
@@ -363,74 +555,31 @@ namespace gsplat_lfs {
         const float* tangential_coeffs, // [C, 2] optional (can be nullptr)
         const float* thin_prism_coeffs, // [C, 2] optional (can be nullptr)
         // outputs
-        int32_t* radii,       // [C, N, 2]
-        float* means2d,       // [C, N, 2]
-        float* depths,        // [C, N]
-        float* conics,        // [C, N, 3]
-        float* compensations, // [C, N] optional (can be nullptr)
-        float* dilations,     // [C, N] optional (can be nullptr)
-        cudaStream_t stream) {
-        int64_t n_elements = C * N;
-        dim3 threads(256);
-        dim3 grid((N + threads.x - 1) / threads.x, C);
-
-        if (n_elements == 0) {
-            // skip the kernel launch if there are no elements
-            return;
+        int32_t* radii,       // [C, N, 2] or [count, 2]
+        float* means2d,       // [C, N, 2] or [count, 2]
+        float* depths,        // [C, N] or [count]
+        float* conics,        // [C, N, 3] or [count, 3]
+        float* compensations, // [C, N] or [count] optional (can be nullptr)
+        float* dilations,     // [C, N] or [count] optional (can be nullptr)
+        cudaStream_t stream,
+        uint32_t count,
+        const int32_t* vis_gids,
+        bool calc_compensations) {
+        if (vis_gids != nullptr && C != 1u) {
+            throw std::invalid_argument("launch_projection_ut_3dgs_fused_kernel: compacted vis_gids requires C == 1");
         }
-
-        const bool rolling = (rs_type != ShutterType::GLOBAL && viewmats1 != nullptr);
-        auto launch_cam = [&]<UtCameraTag kCamTag, bool kRolling>() {
-            projection_ut_3dgs_fused_kernel<float, kCamTag, kRolling>
-                <<<grid, threads, 0, stream>>>(
-                    C,
-                    N,
-                    means,
-                    quats,
-                    scales,
-                    opacities,
-                    viewmats0,
-                    viewmats1,
-                    Ks,
-                    image_width,
-                    image_height,
-                    eps2d,
-                    near_plane,
-                    far_plane,
-                    radius_clip,
-                    ut_params,
-                    rs_type,
-                    radial_coeffs,
-                    tangential_coeffs,
-                    thin_prism_coeffs,
-                    radii,
-                    means2d,
-                    depths,
-                    conics,
-                    compensations,
-                    dilations);
-            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.projection_ut_3dgs_fused");
-        };
-        auto dispatch_cam = [&]<UtCameraTag kCamTag>() {
-            if (rolling)
-                launch_cam.template operator()<kCamTag, true>();
-            else
-                launch_cam.template operator()<kCamTag, false>();
-        };
-        if (camera_model == CameraModelType::PINHOLE) {
-            if (radial_coeffs == nullptr && tangential_coeffs == nullptr && thin_prism_coeffs == nullptr)
-                dispatch_cam.template operator()<UtCameraTag::PERFECT_PINHOLE>();
-            else
-                dispatch_cam.template operator()<UtCameraTag::OPENCV_PINHOLE>();
-        } else if (camera_model == CameraModelType::FISHEYE) {
-            dispatch_cam.template operator()<UtCameraTag::FISHEYE>();
-        } else if (camera_model == CameraModelType::EQUIRECTANGULAR) {
-            dispatch_cam.template operator()<UtCameraTag::EQUIRECTANGULAR>();
-        } else if (camera_model == CameraModelType::THIN_PRISM_FISHEYE) {
-            dispatch_cam.template operator()<UtCameraTag::THIN_PRISM_FISHEYE>();
-        } else {
-            assert(false);
-        }
+        const uint32_t effective_count = (vis_gids != nullptr) ? count : N;
+        const bool calc_mip = calc_compensations || (dilations != nullptr);
+        launch_projection_ut_dispatch<false>(
+            means, quats, scales, opacities,
+            viewmats0, viewmats1, Ks,
+            N, C, effective_count, vis_gids, calc_mip,
+            image_width, image_height,
+            eps2d, near_plane, far_plane, radius_clip,
+            camera_model, ut_params, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+            nullptr, radii, means2d, depths, conics, compensations, dilations,
+            stream);
     }
 
 } // namespace gsplat_lfs

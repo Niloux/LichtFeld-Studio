@@ -191,6 +191,7 @@ namespace lfs::diagnostics {
                                      VramOwner::LossStep, VramOwner::ImageIo}) {
                 for (const auto& row : s.rows) {
                     if (row.kind == VramRowKind::Sampled &&
+                        !(row.scope == "rasterizer.gsplat" && row.label.starts_with("vmm.")) &&
                         (row.method == VramAllocationMethod::Direct ||
                          (!p.exportable_splat_bytes && row.method == VramAllocationMethod::External &&
                           prefix(row.scope, "model.gaussians"))) &&
@@ -209,6 +210,20 @@ namespace lfs::diagnostics {
                 add(out, VramOwner::Densification, capped(gauge(s, key), remaining));
             }
             out.unattributed_roots[2] = static_cast<std::int64_t>(remaining);
+            add(out, VramOwner::Unattributed, remaining);
+        }
+
+        if (p.cuda_standalone_vmm_bytes > 0) {
+            std::size_t remaining = p.cuda_standalone_vmm_bytes;
+            for (const auto& row : s.rows) {
+                if (row.kind == VramRowKind::Sampled &&
+                    row.method == VramAllocationMethod::Direct &&
+                    row.scope == "rasterizer.gsplat" &&
+                    row.label.starts_with("vmm.") &&
+                    row.live_bytes > 0) {
+                    add(out, VramOwner::Rasterizer, capped(row.live_bytes, remaining), &row);
+                }
+            }
             add(out, VramOwner::Unattributed, remaining);
         }
 

@@ -31,6 +31,11 @@ namespace lfs::training {
         float floor_min = 0.05f;
         float lambda_lower_soft = 5.0e-5f;
         float lower_target = 0.20f;
+        // Optional residual cubemap on top of SH3 (0 disables cubemap).
+        int cubemap_res = 64;
+        float lr_cubemap = 0.003f;
+        float lambda_cube_l2 = 0.01f;
+        float lambda_cube_lap = 0.08f;
     };
 
     struct BackgroundSHMask {
@@ -48,7 +53,8 @@ namespace lfs::training {
         int model = 0; // lfs::core::CameraModelType
         int width = 0;
         int height = 0;
-        std::vector<float> rgb_hwc; // [height * width * 3] float32 in [0, 1]
+        std::vector<float> rgb_hwc;   // [height * width * 3] float32 in [0, 1]
+        std::vector<uint8_t> mask_u8; // optional [height * width] SegmentAndIgnore mask
     };
 
     struct ParallaxFitSummary {
@@ -71,6 +77,8 @@ namespace lfs::training {
             lfs::core::Tensor values_cpu; // [3, K, 3] CPU Float32 contiguous
             lfs::core::Tensor c_init_cpu; // [K, 3] CPU Float32 contiguous
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
+            int cubemap_res = 0;
+            lfs::core::Tensor cubemap_values_cpu; // [3, 6, R, R, 3] CPU Float32 contiguous when cubemap_res > 0
         };
 
         struct State {
@@ -82,11 +90,15 @@ namespace lfs::training {
             lfs::core::Tensor y_sphere; // [64, K] CUDA uniform 4pi Fibonacci SH basis
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
             bool closed_black = false;
+            int cubemap_res = 0;
+            lfs::core::Tensor cubemap_values; // [3, 6, R, R, 3] CUDA when cubemap_res > 0
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
 
-        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                              bool use_segment_sky_masks = false,
+                                              bool use_alpha_as_mask = false);
         ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views);
 
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
@@ -95,6 +107,10 @@ namespace lfs::training {
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
+
+        void backward_segment_and_ignore(const lfs::core::Camera& camera, const lfs::core::Tensor& gt_image,
+                                         const lfs::core::Tensor& mask, float sky_photo_weight = 1.0f,
+                                         int erode_radius = 0);
 
         void step();
         void zero_grad();
@@ -110,10 +126,15 @@ namespace lfs::training {
         [[nodiscard]] const lfs::core::Tensor& y_sphere() const noexcept { return y_sphere_; }
         [[nodiscard]] const std::array<float, 3>& up_axis() const noexcept { return up_axis_; }
         [[nodiscard]] bool is_closed_black() const noexcept { return closed_black_; }
+        [[nodiscard]] int cubemap_res() const noexcept { return cubemap_res_; }
+        [[nodiscard]] const lfs::core::Tensor& cubemap_values() const noexcept { return cubemap_values_; }
+        [[nodiscard]] const lfs::core::Tensor& cubemap_grad() const noexcept { return cubemap_grad_; }
 
         [[nodiscard]] std::vector<float> coefficient_values() const;
         void set_coefficient_values(const std::vector<float>& coefficients);
         void set_prior_anchor(const std::vector<float>& c_init, const std::array<float, 3>& up_axis);
+        [[nodiscard]] std::vector<float> cubemap_residual_values() const;
+        void set_cubemap_residual_values(const std::vector<float>& residuals);
 
         void serialize(std::ostream& os) const;
         [[nodiscard]] static DecodedRecord deserialize_record(std::istream& is);
@@ -131,6 +152,11 @@ namespace lfs::training {
         lfs::core::Tensor y_sphere_;
         std::array<float, 3> up_axis_{0.0f, -1.0f, 0.0f};
         bool closed_black_ = false;
+        int cubemap_res_ = 0;
+        lfs::core::Tensor cubemap_values_;
+        lfs::core::Tensor cubemap_grad_;
+        lfs::core::Tensor sky_obs_count_;
+        bool has_sky_obs_gate_ = false;
     };
 
 } // namespace lfs::training

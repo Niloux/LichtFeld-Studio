@@ -7,11 +7,14 @@
 #include "core/crash_handler.hpp"
 #include "core/logger.hpp"
 #include "core/source_site.hpp"
+#include "diagnostics/vram_profiler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <format>
+#include <mutex>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -94,7 +97,51 @@ namespace lfs::core {
         [[nodiscard]] bool is_out_of_memory(const CUresult status) {
             return status == CUDA_ERROR_OUT_OF_MEMORY;
         }
+
+        std::atomic<std::size_t> g_total_vmm_committed_bytes{0};
+        std::atomic<std::size_t> g_standalone_vmm_committed_bytes{0};
+        std::mutex g_standalone_vmm_notify_mutex;
+
+        void adjust_vmm_accounting(const std::size_t old_bytes,
+                                   const std::size_t new_bytes,
+                                   const bool track_standalone,
+                                   const bool notify_profiler = true) noexcept {
+            if (old_bytes == new_bytes) {
+                return;
+            }
+            if (new_bytes > old_bytes) {
+                const std::size_t delta = new_bytes - old_bytes;
+                g_total_vmm_committed_bytes.fetch_add(delta, std::memory_order_relaxed);
+                if (track_standalone) {
+                    std::lock_guard lock(g_standalone_vmm_notify_mutex);
+                    const std::size_t updated =
+                        g_standalone_vmm_committed_bytes.fetch_add(delta, std::memory_order_relaxed) + delta;
+                    if (notify_profiler) {
+                        lfs::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
+                    }
+                }
+            } else {
+                const std::size_t delta = old_bytes - new_bytes;
+                g_total_vmm_committed_bytes.fetch_sub(delta, std::memory_order_relaxed);
+                if (track_standalone) {
+                    std::lock_guard lock(g_standalone_vmm_notify_mutex);
+                    const std::size_t updated =
+                        g_standalone_vmm_committed_bytes.fetch_sub(delta, std::memory_order_relaxed) - delta;
+                    if (notify_profiler) {
+                        lfs::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
+                    }
+                }
+            }
+        }
     } // namespace
+
+    std::size_t VmmDeviceBuffer::total_committed_bytes() noexcept {
+        return g_total_vmm_committed_bytes.load(std::memory_order_relaxed);
+    }
+
+    std::size_t VmmDeviceBuffer::standalone_committed_bytes() noexcept {
+        return g_standalone_vmm_committed_bytes.load(std::memory_order_relaxed);
+    }
 
     VmmDeviceBuffer::VmmDeviceBuffer(VmmDeviceBuffer&& other) noexcept
         : base_(std::exchange(other.base_, 0)),
@@ -103,6 +150,7 @@ namespace lfs::core {
           granularity_bytes_(std::exchange(other.granularity_bytes_, kGranularityBytes)),
           device_(other.device_),
           label_(std::exchange(other.label_, nullptr)),
+          track_standalone_vmm_(std::exchange(other.track_standalone_vmm_, true)),
           chunks_(std::move(other.chunks_)) {
     }
 
@@ -115,6 +163,7 @@ namespace lfs::core {
             granularity_bytes_ = std::exchange(other.granularity_bytes_, kGranularityBytes);
             device_ = other.device_;
             label_ = std::exchange(other.label_, nullptr);
+            track_standalone_vmm_ = std::exchange(other.track_standalone_vmm_, true);
             chunks_ = std::move(other.chunks_);
         }
         return *this;
@@ -125,7 +174,7 @@ namespace lfs::core {
     }
 
     Result<VmmDeviceBuffer> VmmDeviceBuffer::create(
-        const std::size_t reservation_bytes, const char* label) {
+        const std::size_t reservation_bytes, const char* label, const bool track_standalone_vmm) {
         int device = 0;
         if (const cudaError_t status = cudaGetDevice(&device); status != cudaSuccess) {
             return make_error(ErrorInit{
@@ -167,6 +216,7 @@ namespace lfs::core {
         buffer.granularity_bytes_ = granularity;
         buffer.device_ = device;
         buffer.label_ = label;
+        buffer.track_standalone_vmm_ = track_standalone_vmm;
         return buffer;
     }
 
@@ -223,7 +273,9 @@ namespace lfs::core {
                 .offset = offset,
                 .bytes = bytes,
             });
+            const std::size_t old_committed = committed_bytes_;
             committed_bytes_ += bytes;
+            adjust_vmm_accounting(old_committed, committed_bytes_, track_standalone_vmm_);
         }
         return {};
     }
@@ -234,12 +286,15 @@ namespace lfs::core {
             return {};
         }
 
+        const std::size_t old_committed = committed_bytes_;
         while (!chunks_.empty() && chunks_.back().offset >= new_prefix) {
             Chunk& chunk = chunks_.back();
             if (chunk.mapped) {
                 if (const CUresult status = cuMemUnmap(
                         base_ + chunk.offset, chunk.bytes);
                     status != CUDA_SUCCESS) {
+                    committed_bytes_ = chunks_.empty() ? 0 : chunks_.back().offset + chunks_.back().bytes;
+                    adjust_vmm_accounting(old_committed, committed_bytes_, track_standalone_vmm_);
                     return Status::failure(
                         vmm_error(ErrorCode::Internal, label_, "cuMemUnmap decommit chunk",
                                   status, chunk.bytes));
@@ -248,6 +303,8 @@ namespace lfs::core {
             }
             chunk.bytes = 0;
             if (const CUresult status = cuMemRelease(chunk.handle); status != CUDA_SUCCESS) {
+                committed_bytes_ = chunks_.empty() ? 0 : chunks_.back().offset + chunks_.back().bytes;
+                adjust_vmm_accounting(old_committed, committed_bytes_, track_standalone_vmm_);
                 return Status::failure(
                     vmm_error(ErrorCode::Internal, label_, "cuMemRelease decommit chunk",
                               status));
@@ -256,10 +313,12 @@ namespace lfs::core {
         }
 
         committed_bytes_ = chunks_.empty() ? 0 : chunks_.back().offset + chunks_.back().bytes;
+        adjust_vmm_accounting(old_committed, committed_bytes_, track_standalone_vmm_);
         return {};
     }
 
     void VmmDeviceBuffer::release() noexcept {
+        const std::size_t old_committed = committed_bytes_;
         if (gpu_process_teardown_started()) {
             chunks_.clear();
             base_ = 0;
@@ -267,6 +326,7 @@ namespace lfs::core {
             committed_bytes_ = 0;
             granularity_bytes_ = kGranularityBytes;
             label_ = nullptr;
+            adjust_vmm_accounting(old_committed, 0, track_standalone_vmm_, false);
             return;
         }
         if (base_ != 0) {
@@ -301,6 +361,7 @@ namespace lfs::core {
         committed_bytes_ = 0;
         granularity_bytes_ = kGranularityBytes;
         label_ = nullptr;
+        adjust_vmm_accounting(old_committed, 0, track_standalone_vmm_, true);
     }
 
 } // namespace lfs::core

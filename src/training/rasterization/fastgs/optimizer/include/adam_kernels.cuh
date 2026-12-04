@@ -27,7 +27,7 @@ namespace fast_lfs::optimizer::kernels::adam {
     // (matches fused preprocess_backward / joint_adam::kBlockSizeDevice).
     // Frozen / crop-damped rows with zero lr skip the Adam update but still
     // re-encode under the new block bounds (same as fused adam_step_row_joint).
-    template <int BITS>
+    template <int BITS, int MAX_ATTR = 16>
     __global__ void adam_step_joint_contiguous_cu(
         float* param,
         uint8_t* packed,
@@ -79,8 +79,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                                   ? *reinterpret_cast<const float4*>(bounds + 4 * bidx)
                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-        // Means/scale/rot/opacity/sh0 attrs are small (≤4); sh0 is 3.
-        constexpr int kMaxAttr = 16;
+        constexpr int kMaxAttr = MAX_ATTR;
         float us_u[kMaxAttr];
         float us_s[kMaxAttr];
         float local_u_min = kInf, local_u_max = -kInf;
@@ -206,6 +205,9 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
         const bool in_range = prim < n_prims;
 
+        const int grad_stride = ent.grad_stride > 0 ? ent.grad_stride : n_attr;
+        const int32_t grad_row =
+            in_range ? ((ent.grad_index_map != nullptr) ? ent.grad_index_map[prim] : prim) : -1;
         const int last_step = (ent.lazy_step != nullptr) ? ent.lazy_step[bidx] : (ent.step_count - 1);
         if (flush_only) {
             if (ent.lazy_step == nullptr || last_step >= ent.step_count) {
@@ -214,12 +216,12 @@ namespace fast_lfs::optimizer::kernels::adam {
         } else if (ent.allow_lazy && ent.lazy_step != nullptr) {
             bool prim_active = false;
             if (in_range) {
-                if (ent.check_grad_for_active && param_grad != nullptr) {
+                if (ent.check_grad_for_active && param_grad != nullptr && grad_row >= 0) {
 #pragma unroll
                     for (int i = 0; i < kMaxAttr; ++i) {
                         if (i >= n_attr)
                             break;
-                        if (param_grad[static_cast<int64_t>(prim) * n_attr + i] != 0.0f) {
+                        if (param_grad[static_cast<int64_t>(grad_row) * grad_stride + i] != 0.0f) {
                             prim_active = true;
                         }
                     }
@@ -355,10 +357,15 @@ namespace fast_lfs::optimizer::kernels::adam {
                 float m = mv.x;
                 float v = mv.y;
                 if (!flush_only && param_grad != nullptr) {
-                    float grad = param_grad[cell];
-                    if (ent.zero_grad && grad != 0.0f) {
-                        param_grad[cell] = 0.0f;
+                    float raw_grad = 0.0f;
+                    if (grad_row >= 0) {
+                        const int64_t grad_cell = static_cast<int64_t>(grad_row) * grad_stride + i;
+                        raw_grad = param_grad[grad_cell];
+                        if (ent.zero_grad && raw_grad != 0.0f) {
+                            param_grad[grad_cell] = 0.0f;
+                        }
                     }
+                    float grad = raw_grad * ent.grad_scale;
                     if (apply_step) {
                         if (i < 3) {
                             grad += extra_grad[i];

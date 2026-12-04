@@ -118,10 +118,23 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     // Generate random per-pixel RGB background [3, H, W] with values in [0, 1]
+    // power = 1.0 gives E[u] = 0.5; power > 0 shifts E[u^power] = 1 / (power + 1).
     void launch_random_background(
         float* output,
         int H, int W,
         uint64_t seed,
+        cudaStream_t stream = nullptr,
+        float power = 1.0f);
+
+    // Build per-pixel photometric weight [H, W] zeroing mutually saturated highlights
+    // where max(rendered RGB) >= threshold && max(target RGB) >= threshold.
+    void launch_apply_saturation_mask(
+        const float* rendered,
+        const float* target,
+        const float* existing_weight,
+        float* out_weight,
+        int H, int W,
+        float threshold,
         cudaStream_t stream = nullptr);
 
 } // namespace lfs::training::kernels

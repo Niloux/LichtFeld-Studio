@@ -144,6 +144,7 @@ namespace lfs::io {
         MaskParams alpha_mask_params;
         bool fill_masked_rgb = true;
         bool mask_keep_high_band = false;
+        bool mask_keep_segment_band = false;
         std::optional<lfs::core::Tensor> rgb_mask;
         std::uint64_t rgb_mask_revision = 0;
         const lfs::core::UndistortParams* undistort = nullptr;
@@ -329,6 +330,7 @@ namespace lfs::io {
             MaskParams alpha_mask_params;
             bool fill_masked_rgb = true;
             bool mask_keep_high_band = false;
+            bool mask_keep_segment_band = false;
             std::optional<std::filesystem::path> rgb_mask_path;
             std::optional<lfs::core::Tensor> rgb_mask;
             // Cold RGB and its sidecar share the decoded source mask. The sidecar

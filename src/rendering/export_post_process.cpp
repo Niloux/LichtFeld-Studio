@@ -351,9 +351,25 @@ namespace lfs::rendering {
         rgb_chw.sync_to_stream(execution_stream);
         alpha.sync_to_stream(execution_stream);
         band_u8_hwc_out.set_stream(execution_stream);
+
+        lfs::core::Tensor cubemap_gpu;
+        const float* cubemap_ptr = nullptr;
+        if (skybox.cubemap_res > 0) {
+            const size_t expected =
+                size_t{6} * static_cast<size_t>(skybox.cubemap_res) *
+                static_cast<size_t>(skybox.cubemap_res) * size_t{3};
+            if (skybox.cubemap_residual.size() == expected) {
+                device_params.cubemap_res = skybox.cubemap_res;
+                cubemap_gpu = lfs::core::Tensor::from_vector(
+                    skybox.cubemap_residual, {expected}, lfs::core::Device::CUDA);
+                cubemap_gpu.sync_to_stream(execution_stream);
+                cubemap_ptr = cubemap_gpu.ptr<float>();
+            }
+        }
         return launchStatus(
             "composite_skybox_band_kernel",
             exportpp::launchCompositeSkyboxBand(device_params,
+                                                cubemap_ptr,
                                                 rgb_chw.ptr<float>(),
                                                 alpha.ptr<float>(),
                                                 band_u8_hwc_out.ptr<unsigned char>(),

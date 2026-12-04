@@ -5467,4 +5467,40 @@ namespace {
         }
     }
 
+    TEST(CheckpointSkyboxTest, CubemapResidualRoundTripsAndLoadsSnapshot) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+        constexpr int kRes = 4;
+        const size_t slice = size_t{6} * kRes * kRes * 3;
+        std::vector<float> cube(3 * slice, 0.0f);
+        for (size_t i = 0; i < slice; ++i) {
+            cube[i] = 0.04f * std::cos(static_cast<float>(i) * 0.23f);
+            cube[slice + i] = 0.001f * static_cast<float>(i % 5);
+            cube[2 * slice + i] = 0.002f * static_cast<float>(i % 7);
+        }
+        fixture.sky.adopt({.degree = 3,
+                           .step = 11,
+                           .values = lfs::core::Tensor::from_vector(fixture.sky_values, {3, 16, 3}, lfs::core::Device::CUDA),
+                           .grad = lfs::core::Tensor::zeros({16, 3}, lfs::core::Device::CUDA),
+                           .up_axis = {0.15f, -0.96f, 0.23f},
+                           .cubemap_res = kRes,
+                           .cubemap_values = lfs::core::Tensor::from_vector(
+                               cube, {3, 6, static_cast<size_t>(kRes), static_cast<size_t>(kRes), 3}, lfs::core::Device::CUDA)});
+
+        const auto bytes = fixture.write_with(false, BackgroundMode::Skybox);
+        const auto header = checkpoint_header_of(bytes);
+        lfs::training::BackgroundSH restored(0, {.cubemap_res = 0});
+        const auto loaded = fixture.load_with(bytes, nullptr, &restored);
+        ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+        EXPECT_EQ(restored.cubemap_res(), kRes);
+        EXPECT_EQ(restored.cubemap_values().cpu().to_vector(), cube);
+
+        std::istringstream snap_in(bytes, std::ios::binary);
+        const auto snap = lfs::training::load_checkpoint_skybox(snap_in, bytes.size(), header);
+        ASSERT_TRUE(snap.has_value());
+        EXPECT_EQ(snap->cubemap_res, kRes);
+        ASSERT_EQ(snap->cubemap_residual.size(), slice);
+        EXPECT_EQ(std::memcmp(snap->cubemap_residual.data(), cube.data(), slice * sizeof(float)), 0);
+    }
+
 } // namespace

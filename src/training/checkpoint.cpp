@@ -275,7 +275,7 @@ namespace lfs::training {
         }
 
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
-            constexpr uint64_t kMaxSkyboxBlockBytes = 4096;
+            constexpr uint64_t kMaxSkyboxBlockBytes = 8ULL * 1024 * 1024;
             uint64_t bytes = 0;
             lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky background length");
             const auto start = file.tellg();
@@ -304,6 +304,15 @@ namespace lfs::training {
             snapshot.revision = static_cast<std::uint64_t>(record.step) + 1;
             std::copy_n(src, 3 * k, snapshot.coeffs.begin());
             snapshot.up_axis = record.up_axis;
+            if (record.cubemap_res > 0 && record.cubemap_values_cpu.is_valid()) {
+                const auto r = static_cast<size_t>(record.cubemap_res);
+                const size_t cube_elems = size_t{6} * r * r * 3;
+                if (record.cubemap_values_cpu.numel() >= cube_elems) {
+                    const float* const cube_src = record.cubemap_values_cpu.ptr<float>();
+                    snapshot.cubemap_res = record.cubemap_res;
+                    snapshot.cubemap_residual.assign(cube_src, cube_src + cube_elems);
+                }
+            }
             return snapshot;
         }
     } // namespace

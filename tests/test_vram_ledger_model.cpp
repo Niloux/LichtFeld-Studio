@@ -722,3 +722,35 @@ TEST(VramLedger, DirectTensorStorageAndPrivateArenaArePhysicalReservations) {
                                  VramRowKind::Sampled));
     EXPECT_EQ(buildLiveLedger(snap).attributed_bytes, 900u);
 }
+
+TEST(VramLedger, StandaloneVmmLandsInCudaDirectAndAttributesRasterizer) {
+    constexpr std::size_t MiB = 1024ull * 1024ull;
+    VramProfilerSnapshot snap;
+    snap.process.process_memory_valid = true;
+    snap.process.process_used = 100 * MiB;
+    snap.process.cuda_standalone_vmm_bytes = 60 * MiB;
+    snap.gauges.push_back({"vram.audit.tensor.cuda_direct_live_bytes", 30.0 * static_cast<double>(MiB)});
+    snap.rows.push_back(make_row("optimizer.adam", "moments", 20 * MiB,
+                                 VramRowKind::Sampled, VramAllocationMethod::Direct));
+    snap.rows.push_back(make_row("rasterizer.gsplat", "vmm.committed_bytes", 40 * MiB,
+                                 VramRowKind::Sampled, VramAllocationMethod::Direct));
+
+    const auto tree = buildLiveLedger(snap);
+    const VramLedgerNode* cuda_direct = nullptr;
+    for (const auto& root : tree.roots) {
+        if (root.root_id == VramLedgerRootId::CudaDirect) {
+            cuda_direct = &root;
+            break;
+        }
+    }
+    ASSERT_NE(cuda_direct, nullptr);
+    EXPECT_EQ(cuda_direct->measured_bytes, 90 * MiB);
+    EXPECT_EQ(cuda_direct->attributed_bytes, 90 * MiB);
+    EXPECT_EQ(cuda_direct->closure, LedgerClosureState::Closed);
+
+    const auto owners = buildVramOwnerBreakdown(snap);
+    EXPECT_EQ(owners.bytes[static_cast<std::size_t>(VramOwner::Rasterizer)], 40 * MiB);
+    EXPECT_EQ(owners.bytes[static_cast<std::size_t>(VramOwner::Optimizer)], 20 * MiB);
+    EXPECT_EQ(owners.bytes[static_cast<std::size_t>(VramOwner::Unattributed)], 40 * MiB);
+    EXPECT_EQ(static_cast<std::size_t>(owners.sum()), snap.process.process_used);
+}

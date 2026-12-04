@@ -6,6 +6,7 @@
 #include "core/export.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -17,6 +18,7 @@ namespace lfs::core {
         std::optional<double> exposure_ev;
         std::optional<std::chrono::local_time<std::chrono::milliseconds>> capture_time;
         bool complete_exposure = false; // Shutter time, aperture and ISO are all available.
+        std::uint8_t exposure_factor_mask = 0; // Bit 0: shutter time, bit 1: f-number, bit 2: ISO.
     };
 
     /// Exposure and local capture time from the photograph or its full-resolution copy.
@@ -24,7 +26,13 @@ namespace lfs::core {
         const std::filesystem::path& image, const std::filesystem::path& dataset_root,
         const std::filesystem::path& relative_image_name);
 
-    /// Photographic EV = log2(t / N^2 * ISO) from JPEG APP1 Exif, or nullopt.
+    /// photo_exif_for_training_image for many images, read in parallel; results follow the input order.
+    [[nodiscard]] LFS_CORE_API std::vector<PhotoExif> photo_exif_for_training_images(
+        std::span<const std::filesystem::path> image_paths,
+        const std::filesystem::path& dataset_root,
+        std::span<const std::filesystem::path> relative_image_names = {});
+
+    /// Photographic EV = log2(t / N^2 * ISO) from JPEG APP1 Exif or TIFF header, or nullopt.
     [[nodiscard]] LFS_CORE_API std::optional<double>
     exif_exposure_ev(const std::filesystem::path& image);
 

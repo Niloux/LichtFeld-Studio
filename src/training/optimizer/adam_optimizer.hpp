@@ -74,6 +74,14 @@ namespace lfs::training {
                                       lfs::core::Device device,
                                       bool zero_all = false);
 
+    /// Grow, shrink, or initialize per-256-splat-block lazy step tracking tensor.
+    void ensure_lazy_step_capacity(lfs::core::Tensor& lazy_step,
+                                   size_t n_prims,
+                                   size_t capacity_prims,
+                                   lfs::core::Device device,
+                                   int32_t init_step,
+                                   bool reset_all);
+
     enum class ParamType {
         Means,
         Sh0,
@@ -174,7 +182,23 @@ namespace lfs::training {
         }
         [[nodiscard]] bool can_fuse_gut_shN(int iteration) const;
         bool step_gut_fused_shN(int iteration, const float* v_colors, const float* dirs,
-                                int color_stride, cudaStream_t stream);
+                                int color_stride, cudaStream_t stream,
+                                const int32_t* gid_to_vis = nullptr);
+        void set_gut_sh0_fusion(const bool enabled, const float dc_weight = 0.0f,
+                                const float dc_max_rgb = 1.0f) noexcept {
+            gut_sh0_fusion_enabled_ = enabled;
+            gut_sh0_dc_weight_ = dc_weight;
+            gut_sh0_dc_max_rgb_ = dc_max_rgb;
+        }
+        [[nodiscard]] bool can_fuse_gut_sh0(int iteration) const;
+        bool step_gut_fused_sh0(int iteration, const float* v_colors, int color_stride,
+                                const float* blend_peak, cudaStream_t stream,
+                                const int32_t* gid_to_vis = nullptr);
+        [[nodiscard]] bool can_fuse_gut_sb(int iteration) const;
+        bool step_gut_fused_sb(int iteration, const float* v_colors, const float* dirs,
+                               float* v_means, int color_stride,
+                               const float* blend_peak, cudaStream_t stream,
+                               const int32_t* gid_to_vis = nullptr);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
         void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f) noexcept {
             sb_start_iter_ = start_iter;
@@ -335,6 +359,11 @@ namespace lfs::training {
         int64_t fused_step_iteration_ = -1;
         bool last_step_zeroed_gradients_ = false;
         int64_t fused_shN_iteration_ = -1;
+        int64_t fused_sh0_iteration_ = -1;
+        int64_t fused_sb_iteration_ = -1;
+        bool gut_sh0_fusion_enabled_ = false;
+        float gut_sh0_dc_weight_ = 0.0f;
+        float gut_sh0_dc_max_rgb_ = 1.0f;
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;
         GutRegularizationConfig gut_reg_{};

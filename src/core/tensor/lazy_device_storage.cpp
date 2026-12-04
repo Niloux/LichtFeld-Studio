@@ -102,7 +102,8 @@ namespace lfs::core {
         if (reserved_bytes < kMinReservedBytes || !device_supports_vmm()) {
             return nullptr;
         }
-        auto buffer = VmmDeviceBuffer::create(reserved_bytes, "tensor.lazy_direct");
+        auto buffer = VmmDeviceBuffer::create(
+            reserved_bytes, "tensor.lazy_direct", /*track_standalone_vmm=*/false);
         if (!buffer) {
             LOG_DEBUG("Lazy direct storage unavailable ({}); allocating the full capacity",
                       buffer.error().user_message());

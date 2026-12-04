@@ -28,6 +28,10 @@ namespace fast_lfs::optimizer {
         // per-splat GUT shape / DC regularization flags (Scaling / Sh0)
         int apply_gut_scale_reg = 0;
         int apply_gut_dc_reg = 0;
+        // optional strided / scaled input gradient view (0 = contiguous n_attr)
+        int grad_stride = 0;
+        float grad_scale = 1.0f;
+        const std::int32_t* grad_index_map = nullptr; // optional global -> compact gradient row map (-1 = culled)
         // stochastic rounding seed (0 = round-to-nearest)
         std::uint32_t sr_seed = 0;
         // Per-256-splat-block lazy update tracking
@@ -202,7 +206,47 @@ namespace fast_lfs::optimizer {
         cudaStream_t stream = nullptr,
         float sh_rest_reg_weight = 0.0f,
         float* sh_rest_reg_loss_out = nullptr,
-        std::uint32_t sr_seed = 0);
+        std::uint32_t sr_seed = 0,
+        const std::int32_t* gid_to_vis = nullptr);
+
+    // Zero-materialization GUT Spherical Beta Adam: derives v_sb_params directly
+    // from v_colors [n_prims, color_stride] and dirs [n_prims, 3], adds v_means
+    // contribution, updates joint (u,log_s) moments + sb_params, and applies post-step
+    // color decay and clamping inline.
+    void adam_step_sb_joint_from_color(
+        float* sb_params,
+        std::uint8_t* packed,
+        float* bounds,
+        std::int32_t* lazy_step,
+        const float* v_colors,
+        const float* dirs,
+        float* v_means,
+        int color_stride,
+        const bool* frozen_mask,
+        int frozen_mask_size,
+        float frozen_lr_scale,
+        const bool* crop_damping_mask,
+        int crop_damping_mask_size,
+        float cropbox_lr_scale,
+        int n_prims,
+        int sb_lobes,
+        int bits,
+        float lr,
+        float beta1,
+        float beta2,
+        float eps,
+        float bias_correction1_rcp,
+        float bias_correction2_sqrt_rcp,
+        float min_beta,
+        float max_beta,
+        float color_decay,
+        const float* blend_peak,
+        int step_count,
+        bool allow_lazy,
+        bool flush_only,
+        cudaStream_t stream = nullptr,
+        std::uint32_t sr_seed = 0,
+        const std::int32_t* gid_to_vis = nullptr);
 
     // Joint (u,log_s) densify reset: encode true (m,v)=(0,0). Widens block
     // bounds to include 0 when needed and re-encodes the block.

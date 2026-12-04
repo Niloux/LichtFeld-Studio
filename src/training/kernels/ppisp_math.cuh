@@ -325,10 +325,13 @@ __device__ __forceinline__ void ppisp_apply_color_correction(const float3& rgb_i
 
     float3 rgi_out = H * rgi_in;
 
-    float norm_factor = __fdividef(intensity, fmaxf(rgi_out.z, 0.0f) + 1.0e-5f);
-    rgi_out = rgi_out * norm_factor;
+    const float z_floor = 1.0e-4f * fabsf(intensity) + 1.0e-8f;
+    const float z_safe = fmaxf(rgi_out.z, z_floor);
+    const float norm_factor = __fdividef(intensity, z_safe);
+    const float out_r = rgi_out.x * norm_factor;
+    const float out_g = rgi_out.y * norm_factor;
 
-    rgb_out = make_float3(rgi_out.x, rgi_out.y, rgi_out.z - rgi_out.x - rgi_out.y);
+    rgb_out = make_float3(out_r, out_g, intensity - out_r - out_g);
 }
 
 __device__ __forceinline__ void ppisp_apply_crf(const float3& rgb_in, const CRFPPISPChannelParams* crf_params,
@@ -400,8 +403,11 @@ __device__ __forceinline__ float3 ppisp_invert_color(const float3& rgb_in, const
     const float3 rgi_out = make_float3(rgb.x, rgb.y, intensity);
     const float sign = ppisp_dot(c0, r0) < 0.0f ? -1.0f : 1.0f;
     const float3 rgi = make_float3(ppisp_dot(r0, rgi_out), ppisp_dot(r1, rgi_out), ppisp_dot(r2, rgi_out)) * sign;
-    const float scale = __fdividef(intensity, fmaxf(rgi.z, 0.0f) + 1.0e-5f);
-    return make_float3(rgi.x * scale, rgi.y * scale, (rgi.z - rgi.x - rgi.y) * scale);
+    const float z_floor = 1.0e-4f * fabsf(intensity) + 1.0e-8f;
+    const float scale = __fdividef(intensity, fmaxf(rgi.z, z_floor));
+    const float out_r = rgi.x * scale;
+    const float out_g = rgi.y * scale;
+    return make_float3(out_r, out_g, intensity - out_r - out_g);
 }
 
 // Falloff near the rim is a fit to few pixels; limits how much those pixels are lifted.

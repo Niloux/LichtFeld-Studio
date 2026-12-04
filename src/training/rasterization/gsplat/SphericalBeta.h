@@ -22,7 +22,8 @@ namespace gsplat_lfs {
         uint32_t N,
         uint32_t color_stride,
         float* colors, // [C, N, color_stride], added in-place
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const int32_t* vis_gids = nullptr);
 
     void launch_spherical_beta_bwd_kernel(
         const float* dirs,      // [C, N, 3] unnormalized (mean - campos)
@@ -34,6 +35,7 @@ namespace gsplat_lfs {
         uint32_t color_stride,
         float* v_sb_params, // [N, sb_lobes * 6], accumulated
         float* v_means,     // [N, 3] optional, accumulated
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const int32_t* vis_gids = nullptr);
 
 } // namespace gsplat_lfs

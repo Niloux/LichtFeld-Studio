@@ -297,6 +297,7 @@ namespace gsplat_lfs {
 
     __device__ __forceinline__ void flush_splat_grads(
         const int32_t g,
+        const int32_t vid,
         const uint32_t N,
         const bool do_dens,
         const float v_rgb[3],
@@ -315,7 +316,7 @@ namespace gsplat_lfs {
         float* v_opacities,
         float* densification_weight,
         float* densification_error) {
-        float* v_rgb_ptr = v_colors + 3 * g;
+        float* v_rgb_ptr = v_colors + 3 * vid;
         gpuAtomicAdd(v_rgb_ptr, v_rgb[0]);
         gpuAtomicAdd(v_rgb_ptr + 1, v_rgb[1]);
         gpuAtomicAdd(v_rgb_ptr + 2, v_rgb[2]);
@@ -388,7 +389,8 @@ namespace gsplat_lfs {
         float* __restrict__ edge_score_out, const TileRange tiles,
         const ColorVarianceRender, float* __restrict__ blend_peak_out,
         const RenderGradPlanes, const bool edge_weight_fp16,
-        const ExtraDepthBwd) {
+        const ExtraDepthBwd,
+        const int32_t* __restrict__ vis_gids) {
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
         const uint32_t tile_id =
@@ -467,12 +469,13 @@ namespace gsplat_lfs {
 
         auto stage_splat = [&](const int32_t idx, const uint32_t slot) {
             if (idx >= range_start) {
-                const int32_t g = flatten_ids[idx];
-                id_batch[slot] = g;
+                const int32_t vid = flatten_ids[idx];
+                const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
+                id_batch[slot] = vid;
                 const vec3 xyz = means[g];
                 float opac = activated_opacity(opacities[g]);
                 if (compensations != nullptr)
-                    opac *= compensations[g];
+                    opac *= compensations[vid];
                 xyz_opacity_batch[slot] = {xyz.x, xyz.y, xyz.z, opac};
                 const vec3 scale_act = activated_scale(scales[g]);
                 const vec4 quat = quats[g];
@@ -485,12 +488,12 @@ namespace gsplat_lfs {
                     0.f, 0.f, 1.0f / scale_act[2]);
                 mt_batch[slot] = glm::transpose(R * S);
                 if (dilations != nullptr) { // mip filter; kept apart so the unfiltered path is computed as before
-                    scale_batch[slot] = dilated_scale(scale_act, dilations[g]);
+                    scale_batch[slot] = dilated_scale(scale_act, dilations[vid]);
                     mt_batch[slot] = glm::transpose(R * inverse_scale_matrix(scale_batch[slot]));
                 }
-                rgbs_batch[slot * 3u + 0] = colors[g * 3u + 0];
-                rgbs_batch[slot * 3u + 1] = colors[g * 3u + 1];
-                rgbs_batch[slot * 3u + 2] = colors[g * 3u + 2];
+                rgbs_batch[slot * 3u + 0] = colors[vid * 3u + 0];
+                rgbs_batch[slot * 3u + 1] = colors[vid * 3u + 1];
+                rgbs_batch[slot * 3u + 2] = colors[vid * 3u + 2];
             }
         };
 
@@ -565,17 +568,19 @@ namespace gsplat_lfs {
                 if (blend_peak_out)
                     warpMax(blend_peak, warp);
                 if (warp.thread_rank() == 0) {
-                    record_blend_peak(blend_peak_out, id_batch[t], blend_peak);
+                    const int32_t vid = id_batch[t];
+                    const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
+                    record_blend_peak(blend_peak_out, g, blend_peak);
                     // The compensation scales the opacity gradient only and stays detached from the
                     // covariance: feeding this determinant ratio into the scale and rotation gradients
                     // creates long splats.
                     if (compensations != nullptr)
-                        v_opacity_local *= compensations[id_batch[t]];
+                        v_opacity_local *= compensations[vid];
                     flush_splat_grads(
-                        id_batch[t], N, do_dens, v_rgb_local, v_mean_local, v_scale_local,
+                        g, vid, N, do_dens, v_rgb_local, v_mean_local, v_scale_local,
                         v_quat_local, v_opacity_local, densification_weight_local,
                         densification_error_weighted_local,
-                        log_scale_chain(scale_act, scales, dilations, id_batch[t]), opacities[id_batch[t]],
+                        log_scale_chain(scale_act, scales, dilations, g), opacities[g],
                         v_means, v_quats, v_scales, v_colors, v_opacities, densification_weight,
                         densification_error);
                     if constexpr (kEdgeScoring) {
@@ -586,7 +591,9 @@ namespace gsplat_lfs {
             if constexpr (kEdgeScoring) {
                 block.sync();
                 for (uint32_t t = tr; t < static_cast<uint32_t>(batch_size); t += block.size()) {
-                    gpuAtomicAdd(&edge_score_out[id_batch[t]], edge_score_batch[t]);
+                    const int32_t vid = id_batch[t];
+                    const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
+                    gpuAtomicAdd(&edge_score_out[g], edge_score_batch[t]);
                 }
                 block.sync();
             }
@@ -700,7 +707,8 @@ namespace gsplat_lfs {
         float* __restrict__ edge_score_out, const TileRange tiles,
         const ColorVarianceRender color_variance, float* __restrict__ blend_peak_out,
         const RenderGradPlanes grad_planes, const bool edge_weight_fp16,
-        const ExtraDepthBwd extra_depth) {
+        const ExtraDepthBwd extra_depth,
+        const int32_t* __restrict__ vis_gids) {
         auto block = cg::this_thread_block();
         uint32_t cid = block.group_index().x;
         uint32_t tile_id =
@@ -831,6 +839,13 @@ namespace gsplat_lfs {
                 : -1;
         const float v_med =
             (med_id >= 0) ? extra_depth.v_median_depth[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
+        const float med_delta =
+            (med_id >= 0 && extra_depth.median_deltas != nullptr)
+                ? extra_depth.median_deltas[static_cast<size_t>(cid) * bwd_pixels + pix_id]
+                : 0.f;
+        bool med_need_prev = false;
+        float med_prev_w = 0.f;
+        float med_upstream_coeff = 0.f;
         const float fs_lim =
             (kHasRayDepth && extra_depth.has_free_space() && active)
                 ? extra_depth.free_space_limit[static_cast<size_t>(cid) * bwd_pixels + pix_id]
@@ -900,12 +915,13 @@ namespace gsplat_lfs {
             const int32_t batch_size = min(block_size, batch_end + 1 - range_start);
             const int32_t idx = batch_end - tr;
             if (idx >= range_start) {
-                int32_t g = flatten_ids[idx]; // flatten index in [C * N] or [nnz]
-                id_batch[tr] = g;
+                const int32_t vid = flatten_ids[idx]; // flatten index in [C * N] or [nnz]
+                const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
+                id_batch[tr] = vid;
                 const vec3 xyz = means[g];
                 float opac = activated_opacity(opacities[g]);
                 if (compensations != nullptr)
-                    opac *= compensations[g];
+                    opac *= compensations[vid];
                 xyz_opacity_batch[tr] = {xyz.x, xyz.y, xyz.z, opac};
                 const vec3 scale_act = activated_scale(scales[g]);
                 const vec4 quat = quats[g];
@@ -918,12 +934,12 @@ namespace gsplat_lfs {
                     0.f, 0.f, 1.0f / scale_act[2]);
                 mt_batch[tr] = glm::transpose(R * S);
                 if (dilations != nullptr) { // mip filter, as above
-                    scale_batch[tr] = dilated_scale(scale_act, dilations[g]);
+                    scale_batch[tr] = dilated_scale(scale_act, dilations[vid]);
                     mt_batch[tr] = glm::transpose(R * inverse_scale_matrix(scale_batch[tr]));
                 }
 #pragma unroll
                 for (uint32_t k = 0; k < CDIM; ++k) {
-                    rgbs_batch[tr * CDIM + k] = colors[g * CDIM + k];
+                    rgbs_batch[tr * CDIM + k] = colors[vid * CDIM + k];
                 }
             }
             // wait for other threads to collect the gaussians in batch
@@ -1036,8 +1052,32 @@ namespace gsplat_lfs {
                             v_alpha += -T_final * ra * bg_accum;
                         }
                         if constexpr (kHasRayDepth) {
-                            if (med_id >= 0 && isect_idx == med_id) {
-                                v_depth += v_med;
+                            if (med_id >= 0 && v_med != 0.f) {
+                                if (isect_idx == med_id) {
+                                    if (T >= 0.999f) {
+                                        v_depth += v_med;
+                                    } else {
+                                        const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                        const float raw_w = (__logf(T) + 0.69314718056f) / denom;
+                                        const float w = fminf(fmaxf(raw_w, 0.0f), 1.0f);
+                                        v_depth += v_med * w;
+                                        const float dw_div_denom = (v_med * med_delta) / denom;
+                                        if (raw_w > 0.0f && raw_w < 1.0f) {
+                                            v_alpha += -(dw_div_denom * w) * ra;
+                                            med_upstream_coeff = -dw_div_denom;
+                                        }
+                                        med_need_prev = true;
+                                        med_prev_w = 1.0f - w;
+                                    }
+                                } else if (isect_idx < med_id) {
+                                    if (med_need_prev) {
+                                        v_depth += v_med * med_prev_w;
+                                        med_need_prev = false;
+                                    }
+                                    if (med_upstream_coeff != 0.f) {
+                                        v_alpha += med_upstream_coeff * ra;
+                                    }
+                                }
                             }
                         }
                         if constexpr (CDIM >= 3) {
@@ -1102,9 +1142,10 @@ namespace gsplat_lfs {
                     if (blend_peak_out)
                         warpMax(blend_peak, warp);
                     if (warp.thread_rank() == 0) {
-                        const int32_t g = id_batch[t];
+                        const int32_t vid = id_batch[t];
+                        const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
                         record_blend_peak(blend_peak_out, g, blend_peak);
-                        float* v_rgb_ptr = (float*)(v_colors) + CDIM * g;
+                        float* v_rgb_ptr = (float*)(v_colors) + CDIM * vid;
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
                             if constexpr (kHasRayDepth) {
@@ -1132,7 +1173,7 @@ namespace gsplat_lfs {
 
                         // Detached from the covariance, as above.
                         if (compensations != nullptr)
-                            v_opacity_local *= compensations[g];
+                            v_opacity_local *= compensations[vid];
                         const float derivative = lfs::core::sigmoid_derivative_from_logit(opacities[g]);
                         gpuAtomicAdd(v_opacities + g, v_opacity_local * derivative);
                         if (do_dens) {
@@ -1152,7 +1193,9 @@ namespace gsplat_lfs {
             if constexpr (kEdgeScoring) {
                 block.sync();
                 for (uint32_t t = tr; t < static_cast<uint32_t>(batch_size); t += block.size()) {
-                    gpuAtomicAdd(edge_score_out + id_batch[t], edge_score_batch[t]);
+                    const int32_t vid = id_batch[t];
+                    const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
+                    gpuAtomicAdd(edge_score_out + g, edge_score_batch[t]);
                 }
                 block.sync();
             }
@@ -1228,7 +1271,8 @@ namespace gsplat_lfs {
         float* __restrict__ blend_peak_out,
         const RenderGradPlanes grad_planes,
         const bool edge_weight_fp16,
-        const ExtraDepthBwd extra_depth) {
+        const ExtraDepthBwd extra_depth,
+        const int32_t* __restrict__ vis_gids) {
         const uint32_t subs = tile_size / kSplatBwdSub;
         uint32_t cid = 0, tile_id = 0, sub_bit = 0, sub_y = 0, sub_x = 0;
         if (footprint.tile_order != nullptr) {
@@ -1301,6 +1345,9 @@ namespace gsplat_lfs {
         __shared__ float s_cv_buf[kUseCv ? kSplatBwdPixels : 1];
         __shared__ int32_t s_median_id[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float s_v_median[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float s_median_delta[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float s_median_prev_w[kExtraDepth ? kSplatBwdPixels : 1];
+        __shared__ float s_median_upstream[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float2 s_free[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float3 s_ray_o[kSplatBwdSub];
         __shared__ float s_ray_dx[kSplatBwdPixels];
@@ -1387,6 +1434,9 @@ namespace gsplat_lfs {
             if constexpr (kExtraDepth) {
                 s_median_id[p] = -1;
                 s_v_median[p] = 0.f;
+                s_median_delta[p] = 0.f;
+                s_median_prev_w[p] = 0.f;
+                s_median_upstream[p] = 0.f;
                 s_free[p] = make_float2(0.f, 0.f);
             }
             if (x >= image_width || y >= image_height)
@@ -1409,6 +1459,7 @@ namespace gsplat_lfs {
             }
             int32_t med_id = -1;
             float v_med = 0.f;
+            float med_delta = 0.f;
             float fs_lim = 0.f;
             float fs_w = 0.f;
             if constexpr (kExtraDepth && kHasRayDepth) {
@@ -1417,6 +1468,7 @@ namespace gsplat_lfs {
                     med_id = extra_depth.median_ids[epix];
                     if (med_id >= 0) {
                         v_med = extra_depth.v_median_depth[epix];
+                        med_delta = extra_depth.median_deltas != nullptr ? extra_depth.median_deltas[epix] : 0.f;
                         has_gradient |= (v_med != 0.f);
                     }
                 }
@@ -1480,6 +1532,7 @@ namespace gsplat_lfs {
             if constexpr (kExtraDepth) {
                 s_median_id[p] = med_id;
                 s_v_median[p] = v_med;
+                s_median_delta[p] = med_delta;
                 s_free[p] = make_float2(fs_lim, fs_w);
             }
             if constexpr (kEdgeScoring) {
@@ -1576,7 +1629,8 @@ namespace gsplat_lfs {
                 const bool owns = static_cast<int>(lane) < batch;
                 // Lane 0 owns the back-most splat of the batch.
                 const int32_t isect_idx = owns ? s_scratch.surv[base + lane] : 0;
-                const int32_t g = owns ? flatten_ids[isect_idx] : 0;
+                const int32_t vid = owns ? flatten_ids[isect_idx] : 0;
+                const int32_t g = (owns && vis_gids != nullptr) ? vis_gids[vid] : vid;
                 vec3 splat_pos_or_gro{0.f};
                 float opac = 0.f;
                 float max_grayDist = -1.f;
@@ -1590,12 +1644,12 @@ namespace gsplat_lfs {
                     const vec3 xyz = means[g];
                     opac = activated_opacity(opacities[g]);
                     if (compensations != nullptr)
-                        opac *= compensations[g];
+                        opac *= compensations[vid];
                     if (opac >= (1.f / 255.f))
                         max_grayDist = 2.0f * __logf(255.0f * opac) + 1e-3f;
                     vec3 scale_init = activated_scale(scales[g]);
                     if (dilations != nullptr)
-                        scale_init = dilated_scale(scale_init, dilations[g]);
+                        scale_init = dilated_scale(scale_init, dilations[vid]);
                     const vec4 quat_init = quats[g];
                     const mat3 S = mat3(
                         1.0f / scale_init[0], 0.f, 0.f,
@@ -1610,7 +1664,7 @@ namespace gsplat_lfs {
                     }
 #pragma unroll
                     for (uint32_t sc = 0; sc < kSplatColors; ++sc) {
-                        rgb[sc] = colors[g * CDIM + bwd_splat_channel<CDIM>(sc)];
+                        rgb[sc] = colors[vid * CDIM + bwd_splat_channel<CDIM>(sc)];
                     }
                 }
 
@@ -1674,6 +1728,7 @@ namespace gsplat_lfs {
                                 if (blend_peak_out)
                                     blend_peak = fmaxf(blend_peak, fac);
                                 float v_depth = 0.f;
+                                float v_alpha_med = 0.f;
                                 float color_dot = 0.f;
 #pragma unroll
                                 for (uint32_t sc = 0; sc < kSplatColors; ++sc) {
@@ -1692,8 +1747,35 @@ namespace gsplat_lfs {
                                         v_depth += fac * (2.0f * depth) * v_d2;
                                     }
                                     if constexpr (kExtraDepth) {
-                                        if (isect_idx == s_median_id[p]) {
-                                            v_depth += s_v_median[p];
+                                        const int32_t med_id_p = s_median_id[p];
+                                        const float v_med_p = s_v_median[p];
+                                        if (med_id_p >= 0 && v_med_p != 0.f) {
+                                            if (isect_idx == med_id_p) {
+                                                if (T >= 0.999f) {
+                                                    v_depth += v_med_p;
+                                                } else {
+                                                    const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
+                                                    const float raw_w = (__logf(T) + 0.69314718056f) / denom;
+                                                    const float w = fminf(fmaxf(raw_w, 0.0f), 1.0f);
+                                                    v_depth += v_med_p * w;
+                                                    const float dw_div_denom = (v_med_p * s_median_delta[p]) / denom;
+                                                    if (raw_w > 0.0f && raw_w < 1.0f) {
+                                                        v_alpha_med += -(dw_div_denom * w) * ra;
+                                                        s_median_upstream[p] = -dw_div_denom;
+                                                    }
+                                                    s_median_prev_w[p] = 1.0f - w;
+                                                }
+                                            } else if (isect_idx < med_id_p) {
+                                                const float prev_w = s_median_prev_w[p];
+                                                if (prev_w != 0.f) {
+                                                    v_depth += v_med_p * prev_w;
+                                                    s_median_prev_w[p] = 0.f;
+                                                }
+                                                const float up_c = s_median_upstream[p];
+                                                if (up_c != 0.f) {
+                                                    v_alpha_med += up_c * ra;
+                                                }
+                                            }
                                         }
                                         const float2 fs = s_free[p];
                                         if (fs.x > 0.f && depth > 0.f && depth < fs.x && fs.y > 0.f) {
@@ -1704,6 +1786,9 @@ namespace gsplat_lfs {
                                 const float buffer_dot = s_buffer_dot[p];
                                 s_buffer_dot[p] = buffer_dot + color_dot * fac;
                                 float v_alpha = color_dot * T - buffer_dot * ra + ra * s_tail[p];
+                                if constexpr (kHasRayDepth && kExtraDepth) {
+                                    v_alpha += v_alpha_med;
+                                }
                                 if constexpr (kUseCv) {
                                     const float4 cv_t = s_cv_target[p];
                                     if (cv_t.w > 0.f) {
@@ -1778,12 +1863,12 @@ namespace gsplat_lfs {
                     const vec4 quat = quats[g];
                     vec3 scale_act = activated_scale(scales[g]);
                     if (dilations != nullptr)
-                        scale_act = dilated_scale(scale_act, dilations[g]);
+                        scale_act = dilated_scale(scale_act, dilations[vid]);
                     vec3 v_scale{0.f};
                     vec4 v_quat{0.f};
                     quat_scale_to_preci_half_vjp(
                         quat, scale_act, quat_to_rotmat(quat), glm::transpose(v_Mt_sum), v_quat, v_scale);
-                    float* v_rgb_ptr = v_colors + CDIM * g;
+                    float* v_rgb_ptr = v_colors + CDIM * vid;
 #pragma unroll
                     for (uint32_t sc = 0; sc < kSplatColors; ++sc) {
                         if (v_rgb[sc] != 0.f) {
@@ -1816,7 +1901,7 @@ namespace gsplat_lfs {
                     if (v_quat.w != 0.f)
                         gpuAtomicAdd(v_quat_ptr + 3, v_quat.w);
                     if (compensations != nullptr)
-                        v_opacity *= compensations[g];
+                        v_opacity *= compensations[vid];
                     const float v_raw_opac = v_opacity * lfs::core::sigmoid_derivative_from_logit(opacities[g]);
                     if (v_raw_opac != 0.f)
                         gpuAtomicAdd(v_opacities + g, v_raw_opac);
@@ -1925,7 +2010,8 @@ namespace gsplat_lfs {
         float* blend_peak_out,
         const RenderGradPlanes& grad_planes,
         const bool edge_weight_fp16,
-        const ExtraDepthBwd& extra_depth) {
+        const ExtraDepthBwd& extra_depth,
+        const int32_t* vis_gids) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -1986,7 +2072,7 @@ namespace gsplat_lfs {
                 densification_error,
                 densification_error_map,
                 edge_weight_map,
-                edge_score_out, tiles, color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth);
+                edge_score_out, tiles, color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, vis_gids);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 
@@ -2018,7 +2104,7 @@ namespace gsplat_lfs {
                             reinterpret_cast<vec3*>(v_scales),
                             v_colors, v_opacities, densification_weight, densification_error, densification_error_map,
                             edge_weight_map, edge_score_out, tiles, footprint, color_variance, blend_peak_out,
-                            grad_planes, edge_weight_fp16, extra_depth);
+                            grad_planes, edge_weight_fp16, extra_depth, vis_gids);
                         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd_splat");
                     };
                     const bool edges = edge_weight_map != nullptr && edge_score_out != nullptr;
@@ -2211,7 +2297,8 @@ namespace gsplat_lfs {
         float* blend_peak_out,                                                 \
         const RenderGradPlanes& grad_planes,                                   \
         bool edge_weight_fp16,                                                 \
-        const ExtraDepthBwd& extra_depth);
+        const ExtraDepthBwd& extra_depth,                                      \
+        const int32_t* vis_gids);
 
     __INS__(1)
     __INS__(2)

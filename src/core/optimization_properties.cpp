@@ -211,6 +211,13 @@ namespace lfs::core::param {
                         "Weight for structural similarity loss")
             .json_required()
             .all_strategies()
+            .float_prop(&OptimizationParameters::loss_saturation_threshold,
+                        "loss_saturation_threshold", "Saturation Threshold", d.loss_saturation_threshold, 0.0f, 1.0f,
+                        "Mask pixels where both render and target max-channel exceed threshold; 0 disables")
+            .precision(3)
+            .ui_step(0.01)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .float_prop(&OptimizationParameters::color_variance_weight,
                         "color_variance_weight", "Color Variance Weight", d.color_variance_weight, 0.0f, 8.0f,
                         "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables")
@@ -538,6 +545,25 @@ namespace lfs::core::param {
                        "Normal prior coordinate space: auto, camera-opencv, camera-opengl, or world")
             .locale("training.advanced.normal_loss_space")
             .tooltip("training.tooltip.normal_loss_space")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::use_normal_bilateral_grid,
+                       "use_normal_bilateral_grid", "Normal Bilateral Grid", d.use_normal_bilateral_grid,
+                       "Refine per-view normal priors with a coarse SE(3) bilateral grid")
+            .flags(PROP_NEEDS_RESTART | PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::normal_bilateral_grid_lr,
+                        "normal_bilateral_grid_lr", "Normal Grid LR", d.normal_bilateral_grid_lr, 0.0f, 1.0f,
+                        "Learning rate for per-view normal bilateral grid")
+            .precision(4)
+            .ui_step(0.001)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::normal_bilateral_grid_tv_weight,
+                        "normal_bilateral_grid_tv_weight", "Normal Grid TV", d.normal_bilateral_grid_tv_weight, 0.0f, 100.0f,
+                        "3D total-variation smoothness weight for normal bilateral grid")
+            .precision(3)
+            .ui_step(0.1)
             .flags(PROP_ADVANCED)
             .all_strategies()
 
@@ -1164,6 +1190,11 @@ namespace lfs::core::param {
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::bg_match_luminance,
+                       "bg_match_luminance", "Match Background Luminance", d.bg_match_luminance,
+                       "Bias random background toward each camera's mean luminance")
+            .flags(PROP_ADVANCED)
             .all_strategies()
             .build();
     }

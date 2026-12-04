@@ -46,16 +46,21 @@ namespace fast_lfs::optimizer {
             const float* __restrict__ v_colors,
             const float3* __restrict__ dirs,
             const unsigned int color_stride,
-            const unsigned int sh_layout_slots) {
+            const unsigned int sh_layout_slots,
+            const std::int32_t* __restrict__ gid_to_vis) {
             const unsigned int primitive_idx = blockIdx.x * blockDim.x + threadIdx.x;
             using fast_lfs::rasterization::kernels::apply_shN_grads_packed_joint;
             using fast_lfs::rasterization::kernels::ShNGradFromColorDir;
             const bool in_range =
                 primitive_idx < static_cast<unsigned int>(fused_adam.shN.n_primitives);
+            const std::int32_t vid =
+                (!in_range)
+                    ? -1
+                    : ((gid_to_vis != nullptr) ? gid_to_vis[primitive_idx] : static_cast<std::int32_t>(primitive_idx));
             const ShNGradFromColorDir<ACTIVE_SH_BASES> grad_source(
-                in_range ? primitive_idx : 0u,
-                in_range ? v_colors : nullptr,
-                in_range ? dirs : nullptr,
+                vid >= 0 ? static_cast<unsigned int>(vid) : 0u,
+                vid >= 0 ? v_colors : nullptr,
+                vid >= 0 ? dirs : nullptr,
                 color_stride);
             apply_shN_grads_packed_joint<ACTIVE_SH_BASES>(
                 fused_adam,
@@ -180,12 +185,16 @@ namespace fast_lfs::optimizer {
         cudaStream_t stream,
         const float sh_rest_reg_weight,
         float* sh_rest_reg_loss_out,
-        const std::uint32_t sr_seed) {
+        const std::uint32_t sr_seed,
+        const std::int32_t* gid_to_vis) {
         LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "joint_bounds");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(v_colors, "v_colors");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(dirs, "dirs");
+        if (gid_to_vis != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(gid_to_vis, "gid_to_vis");
+        }
         if (n_prims <= 0 || sh_layout_slots <= 0) {
             return;
         }
@@ -235,15 +244,15 @@ namespace fast_lfs::optimizer {
         const auto stride = static_cast<unsigned int>(color_stride);
         if (active_sh_bases == 16) {
             adam_step_shN_joint_from_color_cu<16><<<n_blocks, kBS, 0, stream>>>(
-                fused, v_colors, dirs3, stride, slots);
+                fused, v_colors, dirs3, stride, slots, gid_to_vis);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_shN_joint_from_color<16>");
         } else if (active_sh_bases == 9) {
             adam_step_shN_joint_from_color_cu<9><<<n_blocks, kBS, 0, stream>>>(
-                fused, v_colors, dirs3, stride, slots);
+                fused, v_colors, dirs3, stride, slots, gid_to_vis);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_shN_joint_from_color<9>");
         } else {
             adam_step_shN_joint_from_color_cu<4><<<n_blocks, kBS, 0, stream>>>(
-                fused, v_colors, dirs3, stride, slots);
+                fused, v_colors, dirs3, stride, slots, gid_to_vis);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_shN_joint_from_color<4>");
         }
     }

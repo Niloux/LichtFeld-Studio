@@ -3241,6 +3241,10 @@ namespace lfs::vis {
         const lfs::core::events::state::SceneLoaded::Type type,
         const size_t num_gaussians,
         const int checkpoint_iteration) {
+        if (auto splat_allocator = makeViewerSplatTensorAllocator()) {
+            scene_.setCombinedModelAllocator(std::move(splat_allocator));
+        }
+
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             content_type_ = ContentType::Dataset;
@@ -3523,6 +3527,9 @@ namespace lfs::vis {
         }
 
         try {
+            if (auto splat_allocator = makeViewerSplatTensorAllocator()) {
+                scene_.setCombinedModelAllocator(std::move(splat_allocator));
+            }
             auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
             trainer_mgr->setScene(&scene_);
             trainer_mgr->setTrainer(std::move(trainer));
@@ -3912,6 +3919,10 @@ namespace lfs::vis {
         size_t num_gaussians = splat_data->size();
 
         scene_.clear();
+        const auto splat_allocator = makeViewerSplatTensorAllocator();
+        if (splat_allocator) {
+            scene_.setCombinedModelAllocator(splat_allocator);
+        }
         {
             std::lock_guard lock(state_mutex_);
             splat_paths_.clear();
@@ -3929,6 +3940,13 @@ namespace lfs::vis {
         for (auto& extra : preserved_extra_splats) {
             if (!extra.model) {
                 continue;
+            }
+            if (splat_allocator && !lfs::io::splatTensorsRendererReady(*extra.model)) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*extra.model, splat_allocator); !migrated) {
+                    LOG_WARN("Edit-mode splat migration skipped for '{}': {}",
+                             extra.name,
+                             migrated.error().format());
+                }
             }
             const size_t extra_size = extra.model->size();
             const core::NodeId extra_id = scene_.addSplat(extra.name, std::move(extra.model));
@@ -5257,6 +5275,35 @@ namespace lfs::vis {
 
     lfs::io::SplatTensorAllocator SceneManager::makeExternalSplatAllocator() const {
         return makeViewerSplatTensorAllocator();
+    }
+
+    core::NodeId SceneManager::upsertSkyboxBackgroundNode(
+        const lfs::core::SkyboxSHSnapshot& snapshot,
+        const lfs::core::SkyboxShellOptions& options) {
+        const auto splat_allocator = makeViewerSplatTensorAllocator();
+        if (splat_allocator) {
+            scene_.setCombinedModelAllocator(splat_allocator);
+        }
+
+        const core::NodeId bg_id = lfs::core::upsert_skybox_background_node(scene_, snapshot, options);
+        if (bg_id == core::NULL_NODE) {
+            return core::NULL_NODE;
+        }
+
+        if (splat_allocator) {
+            auto* bg_node = scene_.getNodeById(bg_id);
+            if (bg_node && bg_node->model && !lfs::io::splatTensorsRendererReady(*bg_node->model)) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_node->model, splat_allocator);
+                    !migrated) {
+                    LOG_ERROR("Failed to migrate skybox background node to Vulkan-external storage: {}",
+                              migrated.error().format());
+                    scene_.removeNodeById(bg_id, false);
+                    return core::NULL_NODE;
+                }
+                scene_.invalidateCache();
+            }
+        }
+        return bg_id;
     }
 
     std::string SceneManager::addGeneratedSplatNode(std::unique_ptr<core::SplatData> model,

@@ -42,7 +42,7 @@ namespace gsplat_lfs {
                                         const float* views, float* features,
                                         const float* gf, float* gm, float* gq,
                                         uint32_t N, uint32_t C, uint32_t channels, CameraModelType /*model*/,
-                                        const int32_t* radii) {
+                                        const int32_t* radii, const int32_t* vis_gids) {
             if (channels != 8)
                 return;
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -59,7 +59,7 @@ namespace gsplat_lfs {
                 if (gf0 == 0.f && gf1 == 0.f && gf2 == 0.f)
                     return;
             }
-            const uint32_t g = i % N;
+            const uint32_t g = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[i]) : (i % N);
             const float* v = views + (i / N) * 16;
             const mat3 V = camera_rotation(v);
             const vec3 p = V * vec3(means[3 * g], means[3 * g + 1], means[3 * g + 2]) + vec3(v[3], v[7], v[11]);
@@ -92,18 +92,19 @@ namespace gsplat_lfs {
     void geometry_features_fwd(const float* m, const float* q, const float* s, const float* v,
                                float* f, uint32_t N, uint32_t C, uint32_t channels,
                                CameraModelType model, cudaStream_t stream,
-                               const int32_t* radii) {
+                               const int32_t* radii, const int32_t* vis_gids) {
         if (!N || !C)
             return;
-        features_kernel<false><<<(N * C + 255) / 256, 256, 0, stream>>>(m, q, s, v, f, nullptr, nullptr, nullptr, N, C, channels, model, radii);
+        features_kernel<false><<<(N * C + 255) / 256, 256, 0, stream>>>(m, q, s, v, f, nullptr, nullptr, nullptr, N, C, channels, model, radii, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.forward");
     }
     void geometry_features_bwd(const float* m, const float* q, const float* s, const float* v,
                                const float* gf, float* gm, float* gq,
-                               uint32_t N, uint32_t C, uint32_t channels, CameraModelType model, cudaStream_t stream) {
+                               uint32_t N, uint32_t C, uint32_t channels, CameraModelType model, cudaStream_t stream,
+                               const int32_t* vis_gids) {
         if (!N || !C)
             return;
-        features_kernel<true><<<(N * C + 255) / 256, 256, 0, stream>>>(m, q, s, v, nullptr, gf, gm, gq, N, C, channels, model, nullptr);
+        features_kernel<true><<<(N * C + 255) / 256, 256, 0, stream>>>(m, q, s, v, nullptr, gf, gm, gq, N, C, channels, model, nullptr, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.backward");
     }
     void flatten_scale_grad(const float* s, float* gs, uint32_t N, float weight, cudaStream_t stream,

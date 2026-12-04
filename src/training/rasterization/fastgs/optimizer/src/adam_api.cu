@@ -49,24 +49,30 @@ namespace fast_lfs::optimizer {
         if (n_prims <= 0 || n_attr <= 0) {
             throw std::runtime_error("adam_step_joint_contiguous: n_prims and n_attr must be positive");
         }
+        if (n_attr > 48) {
+            throw std::runtime_error("adam_step_joint_contiguous: n_attr exceeds max supported 48");
+        }
         constexpr int kBS = 256;
         const int n_blocks = (n_prims + kBS - 1) / kBS;
+        auto launch_contiguous = [&]<int BITS, int MAX_ATTR>() {
+            kernels::adam::adam_step_joint_contiguous_cu<BITS, MAX_ATTR><<<n_blocks, kBS, 0, stream>>>(
+                param, packed, bounds, param_grad,
+                frozen_mask, frozen_mask_size, frozen_lr_scale,
+                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
+                n_prims, n_attr, lr, beta1, beta2, eps,
+                bias_correction1_rcp, bias_correction2_sqrt_rcp,
+                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty, sr_seed);
+        };
         if (bits == 16) {
-            kernels::adam::adam_step_joint_contiguous_cu<16><<<n_blocks, kBS, 0, stream>>>(
-                param, packed, bounds, param_grad,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
-                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                n_prims, n_attr, lr, beta1, beta2, eps,
-                bias_correction1_rcp, bias_correction2_sqrt_rcp,
-                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty, sr_seed);
+            if (n_attr <= 16)
+                launch_contiguous.template operator()<16, 16>();
+            else
+                launch_contiguous.template operator()<16, 48>();
         } else if (bits == 8) {
-            kernels::adam::adam_step_joint_contiguous_cu<8><<<n_blocks, kBS, 0, stream>>>(
-                param, packed, bounds, param_grad,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
-                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                n_prims, n_attr, lr, beta1, beta2, eps,
-                bias_correction1_rcp, bias_correction2_sqrt_rcp,
-                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty, sr_seed);
+            if (n_attr <= 16)
+                launch_contiguous.template operator()<8, 16>();
+            else
+                launch_contiguous.template operator()<8, 48>();
         } else {
             throw std::runtime_error("adam_step_joint_contiguous: bits must be 8 or 16");
         }

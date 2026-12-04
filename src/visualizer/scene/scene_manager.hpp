@@ -11,6 +11,7 @@
 #include "core/parameters.hpp"
 #include "core/scene.hpp"
 #include "core/services.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_mirror.hpp"
 #include "geometry/bounding_box.hpp"
 #include "io/loader.hpp"
@@ -281,6 +282,12 @@ namespace lfs::vis {
         // is unavailable. The PLY-sequence streaming player uses this on the main thread to
         // upload background-decoded frames into render-ready storage.
         [[nodiscard]] lfs::io::SplatTensorAllocator makeExternalSplatAllocator() const;
+
+        // Upserts the learned skybox shell node, ensures its tensors use Vulkan-external
+        // storage when available, and wires the scene's combined-model allocator.
+        [[nodiscard]] core::NodeId upsertSkyboxBackgroundNode(
+            const lfs::core::SkyboxSHSnapshot& snapshot,
+            const lfs::core::SkyboxShellOptions& options = {});
 
         std::string duplicateNodeTree(core::NodeId id);
         std::string duplicateNodeTree(std::string name);

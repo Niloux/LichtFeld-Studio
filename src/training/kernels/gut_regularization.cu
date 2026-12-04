@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/cuda_error.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "kernel_stream.hpp"
 #include "lfs/core/warp_reduce.cuh"
 #include "lfs/kernels/gut_regularization.cuh"
@@ -12,24 +13,92 @@
 namespace lfs::training::kernels {
     namespace {
         __global__ void capture_gut_mip_compensation_kernel(
-            const int32_t* radii, const float* compensation, float* view_compensation, const size_t n) {
+            const int32_t* radii, const float* compensation, float* view_compensation,
+            const size_t n, const int32_t* vis_gids) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (i < n && radii[2 * i] > 0 && radii[2 * i + 1] > 0)
-                view_compensation[i] = compensation[i];
+            if (i < n && radii[2 * i] > 0 && radii[2 * i + 1] > 0) {
+                const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+                view_compensation[dst] = compensation[i];
+            }
         }
 
         __global__ void gut_visible_opacity_regularization_kernel(
             const float* opacity_raw, const float* coverage, const float* mip_compensation,
-            float* opacity_grad, const size_t n, const float weight, const float inverse_image_area) {
+            float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
+            const GutSkyNullspaceRegularization sky_nullspace) {
+            __shared__ float s_sky_coeffs[3 * lfs::core::kSkyboxShMaxCoeffs];
+            const bool sky_null_active =
+                sky_nullspace.weight > 0.0f && sky_nullspace.sky_sh_coeffs != nullptr &&
+                sky_nullspace.means != nullptr && sky_nullspace.sh0 != nullptr &&
+                sky_nullspace.cam_position != nullptr;
+            if (sky_null_active) {
+                const int deg = sky_nullspace.sky_sh_degree < 0
+                                    ? 0
+                                    : (sky_nullspace.sky_sh_degree > lfs::core::kSkyboxShMaxDegree
+                                           ? lfs::core::kSkyboxShMaxDegree
+                                           : sky_nullspace.sky_sh_degree);
+                const int n_floats = lfs::core::skybox_sh_num_coeffs(deg) * 3;
+                if (static_cast<int>(threadIdx.x) < n_floats) {
+                    s_sky_coeffs[threadIdx.x] = sky_nullspace.sky_sh_coeffs[threadIdx.x];
+                }
+                __syncthreads();
+            }
+
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n || coverage[i] <= 0.0f)
                 return;
 
-            const float compensation = mip_compensation ? mip_compensation[i] : 1.0f;
-            if (compensation > 0.0f) {
-                const float opacity = 1.0f / (1.0f + expf(-opacity_raw[i]));
-                opacity_grad[i] += lfs::training::visible_opacity_entropy_gradient(
-                    weight, coverage[i] * inverse_image_area, opacity, compensation);
+            const float vis_w = coverage[i] * inverse_image_area;
+            const float opacity = 1.0f / (1.0f + expf(-opacity_raw[i]));
+            float op_grad = 0.0f;
+
+            if (weight > 0.0f) {
+                const float compensation = mip_compensation ? mip_compensation[i] : 1.0f;
+                if (compensation > 0.0f) {
+                    op_grad += lfs::training::visible_opacity_entropy_gradient(
+                        weight, vis_w, opacity, compensation);
+                }
+            }
+
+            if (sky_null_active) {
+                const float mx = sky_nullspace.means[i * 3 + 0];
+                const float my = sky_nullspace.means[i * 3 + 1];
+                const float mz = sky_nullspace.means[i * 3 + 2];
+                const float dx_raw = mx - sky_nullspace.cam_position[0];
+                const float dy_raw = my - sky_nullspace.cam_position[1];
+                const float dz_raw = mz - sky_nullspace.cam_position[2];
+                const float len2 = dx_raw * dx_raw + dy_raw * dy_raw + dz_raw * dz_raw;
+                if (len2 > 1e-12f) {
+                    const float inv_len = rsqrtf(len2);
+                    const float dx = dx_raw * inv_len;
+                    const float dy = dy_raw * inv_len;
+                    const float dz = dz_raw * inv_len;
+                    if (dx * sky_nullspace.sky_up_x + dy * sky_nullspace.sky_up_y +
+                            dz * sky_nullspace.sky_up_z >
+                        0.02f) {
+                        float bg[3];
+                        lfs::core::eval_skybox_sh_rgb_raw(
+                            s_sky_coeffs, sky_nullspace.sky_sh_degree, dx, dy, dz, bg);
+                        const float bg_norm2 = bg[0] * bg[0] + bg[1] * bg[1] + bg[2] * bg[2];
+                        if (bg_norm2 > 0.02f) {
+                            constexpr float kSh0 = 0.28209479177387814f;
+                            const float* coeff = sky_nullspace.sh0 + i * sky_nullspace.sh0_stride;
+                            const float raw_r = 0.5f + kSh0 * coeff[0];
+                            const float raw_g = 0.5f + kSh0 * coeff[1];
+                            const float raw_b = 0.5f + kSh0 * coeff[2];
+                            const float dr = fminf(fmaxf(raw_r, 0.0f), 1.0f) - fminf(bg[0], 1.0f);
+                            const float dg = fminf(fmaxf(raw_g, 0.0f), 1.0f) - fminf(bg[1], 1.0f);
+                            const float db = fminf(fmaxf(raw_b, 0.0f), 1.0f) - fminf(bg[2], 1.0f);
+                            constexpr float kInvTwoSigmaSq = 1.0f / (2.0f * 0.12f * 0.12f);
+                            const float match = expf(-(dr * dr + dg * dg + db * db) * kInvTwoSigmaSq);
+                            op_grad += sky_nullspace.weight * vis_w * match * (1.0f - opacity);
+                        }
+                    }
+                }
+            }
+
+            if (op_grad != 0.0f) {
+                opacity_grad[i] += op_grad;
             }
         }
 
@@ -102,27 +171,27 @@ namespace lfs::training::kernels {
 
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
-        const size_t n, cudaStream_t stream) {
+        const size_t n, cudaStream_t stream, const int32_t* vis_gids) {
         stream = resolve_stream(stream);
         if (n == 0 || !radii || !compensation || !view_compensation)
             return;
         constexpr int kBlock = 256;
         capture_gut_mip_compensation_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            radii, compensation, view_compensation, n);
+            radii, compensation, view_compensation, n, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_opacity_mip");
     }
 
     void launch_gut_visible_opacity_regularization(
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
-        cudaStream_t stream) {
+        cudaStream_t stream, const GutSkyNullspaceRegularization& sky_nullspace) {
         stream = resolve_stream(stream);
-        if (n == 0 || weight <= 0.0f || inverse_image_area <= 0.0f ||
+        if (n == 0 || (weight <= 0.0f && sky_nullspace.weight <= 0.0f) || inverse_image_area <= 0.0f ||
             !opacity_raw || !coverage || !opacity_grad)
             return;
         constexpr int kBlock = 256;
         gut_visible_opacity_regularization_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            opacity_raw, coverage, mip_compensation, opacity_grad, n, weight, inverse_image_area);
+            opacity_raw, coverage, mip_compensation, opacity_grad, n, weight, inverse_image_area, sky_nullspace);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_visible_opacity");
     }
 

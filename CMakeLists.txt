@@ -24,7 +24,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LFS_VCPKG_OVERL
 # Python, video, MCP/TCP or MoGe preprocessing, and none of their vcpkg packages.
 option(LFS_TRAINER_ONLY "Build only the headless lfs_train executable without GUI, Python and video dependencies" OFF)
 if(LFS_TRAINER_ONLY)
-    if(BUILD_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS OR BUILD_LOCALIZATION_TESTS)
+    if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS OR BUILD_LOCALIZATION_TESTS)
         message(FATAL_ERROR "LFS_TRAINER_ONLY cannot be combined with the test options; use a regular build directory for tests")
     endif()
     if(BUILD_PORTABLE)
@@ -40,7 +40,7 @@ endif()
 # cache values are visible before project(), when the vcpkg toolchain resolves
 # manifest features.
 list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES tests vulkan-validation)
-if(BUILD_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
+if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 
@@ -223,6 +223,7 @@ add_custom_target(lfs_git_version ALL
 )
 
 option(BUILD_TESTS "Build tests" OFF)
+option(BUILD_TRAINING_TESTS "Build focused Torch-free CUDA training, rasterizer, and VRAM tests" OFF)
 option(BUILD_PANEL_LAYOUT_TESTS "Build focused panel layout and registry tests" OFF)
 option(BUILD_VISUALIZER_TESTS "Build CPU-only visualizer tests without LibTorch" OFF)
 option(BUILD_FORMAT_TESTS "Build only the CPU-only .licht format tests (no CUDA)" OFF)
@@ -1340,11 +1341,13 @@ endif() # NOT LFS_TRAINER_ONLY
 # =============================================================================
 # TESTING (Optional)
 # =============================================================================
-if(BUILD_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_LOCALIZATION_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
+if(BUILD_TESTS OR BUILD_TRAINING_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_LOCALIZATION_TESTS OR BUILD_PANEL_LAYOUT_TESTS OR BUILD_VISUALIZER_TESTS)
     enable_testing()
     add_subdirectory(tests)
     if(BUILD_UNICODE_TEST_ONLY)
         message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R UnicodePathTest'")
+    elseif(BUILD_TRAINING_TESTS AND NOT BUILD_TESTS)
+        message(STATUS "Torch-free training tests enabled. Build targets 'gsplat_tests' and 'vram_and_map_tests'")
     elseif(BUILD_LOCALIZATION_TESTS AND NOT BUILD_TESTS)
         message(STATUS "Headless localization tests enabled. Build with 'ninja test_localization_contracts' and run with 'ctest -R LocalizationContracts'")
     elseif(BUILD_PANEL_LAYOUT_TESTS AND NOT BUILD_TESTS)

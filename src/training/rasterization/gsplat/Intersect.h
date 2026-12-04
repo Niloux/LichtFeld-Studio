@@ -37,6 +37,25 @@ namespace gsplat_lfs {
         uint32_t* isect_keys32 = nullptr,         // optional 32-bit packed pair output
         uint32_t mask_bits = 0);                  // sub-tile mask bit count in low bits of isect_keys32
 
+    void launch_intersect_count_rows_kernel(
+        const float* means2d,
+        const int32_t* radii,
+        const int64_t* camera_ids,
+        uint32_t C,
+        uint32_t N,
+        uint32_t nnz,
+        bool packed,
+        uint32_t tile_size,
+        uint32_t tile_width,
+        uint32_t tile_height,
+        bool sub_masks_enabled,
+        TileRange tiles,
+        const float* conics,
+        const uint32_t* tile_sub_masks,
+        unsigned long long* row_counts, // [C * tile_height], caller zeroes
+        int32_t* tiles_per_gauss,       // [packed ? nnz : C * N]
+        cudaStream_t stream = nullptr);
+
     // Per tile, one bit per kCullSubTile sub-tile (row-major) that has a pixel of
     // weight > 0 within one sub-tile of it. The margin keeps windowed losses such as
     // SSIM exact at the mask border.
@@ -86,6 +105,32 @@ namespace gsplat_lfs {
         int32_t* offsets,
         cudaStream_t stream = nullptr);
 
+    [[nodiscard]] size_t query_radix_sort_workspace_bytes(
+        int64_t n_isects,
+        uint32_t tile_n_bits,
+        uint32_t cam_n_bits,
+        uint32_t begin_bit,
+        cudaStream_t stream = nullptr);
+
+    [[nodiscard]] size_t query_radix_sort_workspace_bytes_u32(
+        int64_t n_isects,
+        uint32_t tile_n_bits,
+        uint32_t cam_n_bits,
+        uint32_t begin_bit,
+        cudaStream_t stream = nullptr);
+
+    [[nodiscard]] size_t query_depth_sort_workspace_bytes(
+        uint32_t n,
+        cudaStream_t stream = nullptr);
+
+    [[nodiscard]] size_t query_tile_order_workspace_bytes(
+        uint32_t n_tiles,
+        cudaStream_t stream = nullptr);
+
+    [[nodiscard]] size_t query_cumsum_workspace_bytes(
+        uint32_t n_elements,
+        cudaStream_t stream = nullptr);
+
     void radix_sort_double_buffer(
         int64_t n_isects,
         uint32_t tile_n_bits,
@@ -100,7 +145,9 @@ namespace gsplat_lfs {
         size_t& cub_ws_bytes,
         int64_t& cub_n,
         uint32_t& cub_end_bit,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
 
     void radix_sort_double_buffer_u32(
         int64_t n_isects,
@@ -116,7 +163,9 @@ namespace gsplat_lfs {
         size_t& cub_ws_bytes,
         int64_t& cub_n,
         uint32_t& cub_end_bit,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
 
     // Stable order of the elements by the depth bits the pair keys carry; returns
     // values or values_alt, whichever holds the sorted indices.
@@ -128,7 +177,9 @@ namespace gsplat_lfs {
         int32_t* values,
         int32_t* values_alt,
         cudaStream_t stream,
-        const int32_t* radii = nullptr);
+        const int32_t* radii = nullptr,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
 
     const int32_t* sort_tiles_by_count_descending(
         const int32_t* tile_offsets,
@@ -137,12 +188,16 @@ namespace gsplat_lfs {
         uint32_t* keys_alt,
         int32_t* vals,
         int32_t* vals_alt,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
 
     void compute_cumsum_gpu(
         const int32_t* input,
         int64_t* output,
         uint32_t n_elements,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
 
 } // namespace gsplat_lfs

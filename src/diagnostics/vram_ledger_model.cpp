@@ -284,7 +284,9 @@ namespace lfs::diagnostics {
             if (gauge.key == "vram.audit.tensor.cuda_direct_live_bytes")
                 tensor_direct = gauge_bytes(gauge.value);
         }
-        const std::size_t direct_live = snapshot.accounted_direct_live_bytes + tensor_direct;
+        const std::size_t standalone_vmm = proc.cuda_standalone_vmm_bytes;
+        const std::size_t direct_live =
+            snapshot.accounted_direct_live_bytes + tensor_direct + standalone_vmm;
         const bool arena_external_backing = policy.arena_external_backing ||
                                             (proc.shared_scratch_bytes > 0 &&
                                              std::ranges::any_of(snapshot.rows, [](const auto& row) {
@@ -453,6 +455,10 @@ namespace lfs::diagnostics {
                   VramRowKind::Hooked);
         add_child(root_c, "tensor_direct_storage", tensor_direct, AttributionState::Justified,
                   VramRowKind::Sampled, "independent direct tensor allocations");
+        if (standalone_vmm > 0) {
+            add_child(root_c, "standalone_vmm", standalone_vmm, AttributionState::Justified,
+                      VramRowKind::Sampled, "independent CUDA VMM reservations");
+        }
         if (viewer_cuda_external > 0) {
             for (const auto& row : snapshot.rows) {
                 if (row.live_bytes == 0 || !is_viewer_cuda_external_row(row)) {
@@ -466,7 +472,8 @@ namespace lfs::diagnostics {
                           "viewer decoder driver/direct allocation");
             }
         }
-        root_c.attributed_bytes = hooked_direct_bytes + tensor_direct + viewer_cuda_external;
+        root_c.attributed_bytes =
+            hooked_direct_bytes + tensor_direct + standalone_vmm + viewer_cuda_external;
         apply_closure(root_c, ledger_epsilon(root_c.measured_bytes, policy));
 
         auto root_d = make_root(VramLedgerRootId::RasterizerArena, arena_live, "rasterizer");

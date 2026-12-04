@@ -9202,8 +9202,8 @@ namespace lfs::vis::project {
                                             (view_mode && *view_mode == 2 && !*view_explicit);
                                         if (legacy_skybox_project) {
                                             has_bg_shell =
-                                                lfs::core::upsert_skybox_background_node(
-                                                    manager->getScene(), *skybox_snapshot) != lfs::core::NULL_NODE;
+                                                manager->upsertSkyboxBackgroundNode(
+                                                    *skybox_snapshot) != lfs::core::NULL_NODE;
                                         }
                                     }
                                     if (auto* rendering = viewer_.getRenderingManager()) {

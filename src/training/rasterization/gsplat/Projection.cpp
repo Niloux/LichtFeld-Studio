@@ -39,7 +39,9 @@ namespace gsplat_lfs {
         float* conics,
         float* compensations,
         float* dilations,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        uint32_t count,
+        const int32_t* vis_gids) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -49,8 +51,12 @@ namespace gsplat_lfs {
         gsplat_lfs::debug_validate_cuda_pointer(means2d, "means2d");
         gsplat_lfs::debug_validate_cuda_pointer(depths, "depths");
         gsplat_lfs::debug_validate_cuda_pointer(conics, "conics");
+        if (vis_gids != nullptr) {
+            gsplat_lfs::debug_validate_cuda_pointer(vis_gids, "vis_gids");
+        }
 
-        if (N == 0 || C == 0) {
+        const uint32_t effective_count = (vis_gids != nullptr) ? count : N;
+        if (N == 0 || C == 0 || effective_count == 0) {
             return;
         }
 
@@ -62,7 +68,7 @@ namespace gsplat_lfs {
             camera_model, ut_params, rs_type,
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
             radii, means2d, depths, conics, compensations, dilations,
-            stream);
+            stream, count, vis_gids, calc_compensations);
     }
 
 } // namespace gsplat_lfs

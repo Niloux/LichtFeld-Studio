@@ -26,7 +26,8 @@ namespace lfs::io {
         }
         template <typename T>
         __global__ void make_keep(const T* image, const float* mask, const uint8_t* mask_bytes, uint8_t* keep, unsigned* first,
-                                  unsigned count, int channels, bool alpha, bool invert, float threshold, bool high_band) {
+                                  unsigned count, int channels, bool alpha, bool invert, float threshold, bool high_band,
+                                  bool keep_segment_band) {
             const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
             unsigned candidate = missing;
             if (i < count) {
@@ -35,7 +36,8 @@ namespace lfs::io {
                                            : mask[i];
                 if (invert)
                     value = __fsub_rn(1.f, value);
-                const bool retained = high_band         ? value > (250.5f / 255.0f)
+                const bool retained = high_band         ? (keep_segment_band ? value >= (127.5f / 255.0f)
+                                                                             : value > (250.5f / 255.0f))
                                       : threshold > 0.f ? lfs::core::cuda::mask_value_at_least(value, threshold)
                                                         : value > 0.f;
                 keep[i] = retained;
@@ -108,7 +110,8 @@ namespace lfs::io {
             const uint8_t* bytes = !policy.alpha && mask.dtype() == lfs::core::DataType::UInt8 ? mask.ptr<uint8_t>() : nullptr;
             make_keep<<<(static_cast<size_t>(h) * w + 255) / 256, 256, 0, stream>>>(
                 static_cast<const T*>(image.data_ptr()), values, bytes, keep, first,
-                h * w, c, policy.alpha, policy.invert, policy.threshold, policy.keep_high_band);
+                h * w, c, policy.alpha, policy.invert, policy.threshold, policy.keep_high_band,
+                policy.keep_segment_band);
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "classify source mask for image fill");
             fill_rgb<<<dim3((w + tile - 1) / tile, (h + tile - 1) / tile), tile * tile, 0, stream>>>(
                 static_cast<T*>(image.data_ptr()), keep, first, w, h, c);

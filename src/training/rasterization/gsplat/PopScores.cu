@@ -7,18 +7,19 @@
 #include "Utils.cuh"
 
 namespace gsplat_lfs {
-    __device__ float pop_alpha(const PopScoreInputs& p, int g, const WorldRay& ray) {
+    __device__ float pop_alpha(const PopScoreInputs& p, int vid, const WorldRay& ray) {
+        const int g = p.vis_gids ? p.vis_gids[vid] : vid;
         const vec3 xyz = reinterpret_cast<const vec3*>(p.means)[g];
         vec3 scale = activated_scale(reinterpret_cast<const vec3*>(p.scales)[g]);
         if (p.dilations != nullptr)
-            scale = dilated_scale(scale, p.dilations[g]);
+            scale = dilated_scale(scale, p.dilations[vid]);
         const mat3 R = quat_to_rotmat(reinterpret_cast<const vec4*>(p.quats)[g]);
         const mat3 S(1.f / scale[0], 0.f, 0.f, 0.f, 1.f / scale[1], 0.f, 0.f, 0.f, 1.f / scale[2]);
         const mat3 iscl_rot = S * glm::transpose(R);
         const vec3 gro = iscl_rot * (ray.ray_org - xyz);
         const vec3 grd = safe_normalize(iscl_rot * ray.ray_dir);
         const vec3 cross = glm::cross(grd, gro);
-        const float opacity = activated_opacity(p.opacities[g]) * (p.compensations ? p.compensations[g] : 1.f);
+        const float opacity = activated_opacity(p.opacities[g]) * (p.compensations ? p.compensations[vid] : 1.f);
         return min(0.999f, opacity * __expf(-0.5f * glm::dot(cross, cross)));
     }
 
@@ -55,14 +56,15 @@ namespace gsplat_lfs {
             behind[c] = p.background_image ? p.background_image[c * pixels + pix] : (p.background ? p.background[c] : 0.f);
         double transmittance = T;
         for (int i = stop - 1; i >= begin; --i) {
-            const int g = p.ids[i];
-            const float a = pop_alpha(p, g, ray);
+            const int vid = p.ids[i];
+            const int g = p.vis_gids ? p.vis_gids[vid] : vid;
+            const float a = pop_alpha(p, vid, ray);
             if (a < 1.f / 255.f)
                 continue;
             transmittance /= (1.f - a);
             double score = 0;
             for (int c = 0; c < 3; ++c) {
-                const double color = p.colors[g * p.channels + c];
+                const double color = p.colors[vid * p.channels + c];
                 const double delta = transmittance * a * (color - behind[c]);
                 score += delta * delta;
                 behind[c] = a * color + (1.f - a) * behind[c];

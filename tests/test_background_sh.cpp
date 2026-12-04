@@ -262,12 +262,16 @@ TEST(BackgroundShTest, AdamRegularizersKeepFull4PiPositiveWithoutBlackSeams) {
 }
 
 TEST(BackgroundShTest, SerializeRoundTripsAndRejectsMalformedData) {
-    BackgroundSH sky_bg(3);
+    BackgroundSH sky_bg(3, {.cubemap_res = 4});
     std::vector<float> c(48, 0.0f);
     for (size_t i = 0; i < 48; ++i)
         c[i] = 0.05f * static_cast<float>(static_cast<int>(i % 7) - 3);
     sky_bg.set_coefficient_values(c);
     sky_bg.set_prior_anchor(c, {0.2f, -0.95f, 0.24f});
+    std::vector<float> cube(6 * 4 * 4 * 3, 0.0f);
+    for (size_t i = 0; i < cube.size(); ++i)
+        cube[i] = 0.02f * std::sin(static_cast<float>(i) * 0.31f);
+    sky_bg.set_cubemap_residual_values(cube);
     sky_bg.step();
 
     std::ostringstream out(std::ios::binary);
@@ -275,12 +279,14 @@ TEST(BackgroundShTest, SerializeRoundTripsAndRejectsMalformedData) {
     const std::string blob = out.str();
 
     std::istringstream in(blob, std::ios::binary);
-    BackgroundSH restored(0);
+    BackgroundSH restored(0, {.cubemap_res = 0});
     restored.adopt(BackgroundSH::deserialize(in));
     EXPECT_EQ(restored.degree(), 3);
     EXPECT_EQ(restored.step_count(), 1);
+    EXPECT_EQ(restored.cubemap_res(), 4);
     EXPECT_EQ(restored.values().to_vector(), sky_bg.values().to_vector());
     EXPECT_EQ(restored.c_init().to_vector(), sky_bg.c_init().to_vector());
+    EXPECT_EQ(restored.cubemap_values().to_vector(), sky_bg.cubemap_values().to_vector());
     EXPECT_EQ(restored.up_axis(), sky_bg.up_axis());
 
     // Bad version, degree > 3, and truncated streams throw.
@@ -403,4 +409,332 @@ TEST(BackgroundShTest, UndistortedFisheyeRenderUsesPinholeProjection) {
     ASSERT_EQ(a.size(), b.size());
     for (size_t i = 0; i < a.size(); ++i)
         EXPECT_NEAR(a[i], b[i], 1e-6f) << "idx=" << i;
+}
+
+TEST(BackgroundShTest, SegmentAndIgnoreBackwardLearnsSkyAndIgnoresZeroBand) {
+    const auto cam = make_camera(test_rot());
+    const auto dirs = host_directions(*cam);
+    const size_t n = dirs.size();
+
+    std::vector<double> coeffs(48, 0.0);
+    for (size_t i = 0; i < 48; ++i)
+        coeffs[i] = 0.06 * std::cos(static_cast<double>(i) * 1.1 + 0.2);
+    coeffs[0] = 0.7;
+    coeffs[1] = 0.4;
+    coeffs[2] = 0.9;
+
+    BackgroundSH sky_bg(3);
+    sky_bg.set_coefficient_values(std::vector<float>(coeffs.begin(), coeffs.end()));
+    const auto raw = host_raw(dirs, coeffs);
+
+    std::vector<uint8_t> mask_u8(n, 0);
+    std::vector<double> gt(3 * n, 0.0);
+    std::vector<float> kept_bg_vec(3 * n, 0.0f);
+    for (size_t p = 0; p < n; ++p) {
+        const int band = static_cast<int>(p % 3);
+        mask_u8[p] = (band == 0) ? 0 : ((band == 1) ? 128 : 255);
+        for (int c = 0; c < 3; ++c) {
+            const double pred = std::max(raw[c * n + p], 0.0);
+            const double delta = ((p + static_cast<size_t>(c)) % 2 == 0) ? 0.18 : -0.02;
+            gt[c * n + p] = std::clamp(pred + delta, 0.0, 1.0);
+            kept_bg_vec[c * n + p] = 0.1f + 0.05f * static_cast<float>((p + static_cast<size_t>(c)) % 7);
+        }
+    }
+
+    constexpr double kSkyPhotoWeight = 1.5;
+    constexpr double kDelta = 0.05;
+    auto huber_loss = [&](const double diff) {
+        const double ad = std::abs(diff);
+        return ad <= kDelta ? (0.5 * diff * diff / kDelta) : (ad - 0.5 * kDelta);
+    };
+    const auto eval_loss = [&](const std::vector<double>& cvec) {
+        const auto r = host_raw(dirs, cvec);
+        double loss = 0.0;
+        const double sky_scale = kSkyPhotoWeight / (3.0 * static_cast<double>(n));
+        for (size_t p = 0; p < n; ++p) {
+            if (mask_u8[p] == 128) {
+                for (int c = 0; c < 3; ++c)
+                    loss += sky_scale * huber_loss(std::max(r[c * n + p], 0.0) - gt[c * n + p]);
+            }
+        }
+        return loss;
+    };
+
+    const Tensor gt_t = Tensor::from_vector(
+        std::vector<float>(gt.begin(), gt.end()), {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const Tensor mask_t = Tensor::from_vector(
+        std::vector<int>(mask_u8.begin(), mask_u8.end()),
+        {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA)
+                              .to(DataType::UInt8);
+
+    // Forward render under SegmentAndIgnore: Keep (255) pixels receive kept_bg, Segment (128) pixels receive SH skybox.
+    const Tensor kept_bg = Tensor::from_vector(
+        kept_bg_vec, {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const BackgroundSHMask seg_ignore_mask{.mask = mask_t, .segment_and_ignore = true};
+    Tensor rendered;
+    sky_bg.render(*cam, rendered, &seg_ignore_mask, kept_bg);
+    const auto rendered_vec = rendered.cpu().to_vector();
+    for (size_t p = 0; p < n; ++p) {
+        if (mask_u8[p] == 255) {
+            for (size_t c = 0; c < 3; ++c)
+                EXPECT_NEAR(rendered_vec[c * n + p], kept_bg_vec[c * n + p], 1e-6f);
+        } else if (mask_u8[p] == 128) {
+            for (size_t c = 0; c < 3; ++c)
+                EXPECT_NEAR(rendered_vec[c * n + p], static_cast<float>(std::max(raw[c * n + p], 0.0)), 1e-5f);
+        }
+    }
+
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, mask_t, static_cast<float>(kSkyPhotoWeight));
+    const auto grad = sky_bg.grad().to_vector();
+
+    constexpr double eps = 1e-5;
+    for (size_t i = 0; i < 48; ++i) {
+        auto plus = coeffs, minus = coeffs;
+        plus[i] += eps;
+        minus[i] -= eps;
+        const double fd = (eval_loss(plus) - eval_loss(minus)) / (2.0 * eps);
+        EXPECT_NEAR(grad[i], fd, 1e-4 * std::abs(fd) + 1e-4) << "coeff=" << i;
+    }
+
+    // Zero-band only: targets on ignore pixels must yield exact zero gradient.
+    const Tensor all_zero_mask = Tensor::zeros({static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA, DataType::UInt8);
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, all_zero_mask, static_cast<float>(kSkyPhotoWeight));
+    for (const float gv : sky_bg.grad().to_vector())
+        EXPECT_EQ(gv, 0.0f);
+
+    // Keep-band only: foreground pixels must never push gradients into the skybox.
+    const Tensor all_keep_mask = Tensor::full(
+        {static_cast<size_t>(kH), static_cast<size_t>(kW)}, 255.0f, Device::CUDA, DataType::Float32)
+                                     .to(DataType::UInt8);
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, all_keep_mask, static_cast<float>(kSkyPhotoWeight));
+    for (const float gv : sky_bg.grad().to_vector())
+        EXPECT_EQ(gv, 0.0f);
+}
+
+TEST(BackgroundShTest, MaskPriorFitsSkyFromSegmentBandAndFallsBackOnClosedIndoor) {
+    // Heavily occluded forest canopy where unmasked parallax fails, but mask==128 reveals true sky patches.
+    auto views = make_outdoor_views(24, 48, 36);
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto& v = views[i];
+        v.mask_u8.assign(static_cast<size_t>(v.width * v.height), 255);
+        for (int y = 0; y < v.height; ++y) {
+            for (int x = 0; x < v.width; ++x) {
+                const size_t px = static_cast<size_t>(y * v.width + x);
+                if (x < 3 || y >= v.height - 3) {
+                    v.mask_u8[px] = 0;
+                    v.rgb_hwc[px * 3 + 0] = 0.0f;
+                    v.rgb_hwc[px * 3 + 1] = 0.0f;
+                    v.rgb_hwc[px * 3 + 2] = 0.0f;
+                    continue;
+                }
+                double cd[3];
+                sky::camera_ray<double>(sky::kModelPinhole, x, y, v.width, v.height, v.fx, v.fy, v.cx, v.cy, cd);
+                const glm::dvec3 d = glm::normalize(glm::dvec3(
+                    v.rotation_w2c[0] * cd[0] + v.rotation_w2c[3] * cd[1] + v.rotation_w2c[6] * cd[2],
+                    v.rotation_w2c[1] * cd[0] + v.rotation_w2c[4] * cd[1] + v.rotation_w2c[7] * cd[2],
+                    v.rotation_w2c[2] * cd[0] + v.rotation_w2c[5] * cd[1] + v.rotation_w2c[8] * cd[2]));
+                if (-d.y > 0.12) {
+                    if ((x + y) % 5 == 0) {
+                        v.mask_u8[px] = 128;
+                        v.rgb_hwc[px * 3 + 0] = 0.35f;
+                        v.rgb_hwc[px * 3 + 1] = 0.72f;
+                        v.rgb_hwc[px * 3 + 2] = 0.94f;
+                    } else {
+                        const float foliage = (((x ^ y) & 1) ? 0.28f : 0.10f);
+                        v.rgb_hwc[px * 3 + 0] = foliage * 0.7f;
+                        v.rgb_hwc[px * 3 + 1] = foliage;
+                        v.rgb_hwc[px * 3 + 2] = foliage * 0.5f;
+                    }
+                }
+            }
+        }
+    }
+
+    // Without mask_u8, dense foliage defeats the unmasked parallax gate -> closed black.
+    auto unmasked_views = views;
+    for (auto& v : unmasked_views)
+        v.mask_u8.clear();
+    BackgroundSH unmasked_sky(3);
+    EXPECT_TRUE(unmasked_sky.fit_parallax_prior_from_views(unmasked_views).closed_scene);
+
+    // With mask_u8==128, the mask prior recovers the blue sky accurately and stays positive over 4pi.
+    BackgroundSH masked_sky(3);
+    const auto summary = masked_sky.fit_parallax_prior_from_views(views);
+    EXPECT_FALSE(summary.closed_scene);
+    EXPECT_FALSE(masked_sky.is_closed_black());
+    EXPECT_GT(summary.stage2_bins, 4);
+    EXPECT_GT(min_raw_4pi(masked_sky.coefficient_values()), 0.0);
+
+    const auto cam = make_camera(test_rot());
+    Tensor rendered;
+    masked_sky.render(*cam, rendered);
+    const auto px_out = rendered.cpu().to_vector();
+    const size_t np = static_cast<size_t>(kW * kH);
+    const auto dirs = host_directions(*cam);
+    int checked = 0;
+    for (size_t p = 0; p < np; ++p) {
+        if (-dirs[p].y > 0.25) {
+            EXPECT_NEAR(px_out[0 * np + p], 0.35f, 0.12f);
+            EXPECT_NEAR(px_out[1 * np + p], 0.72f, 0.12f);
+            EXPECT_NEAR(px_out[2 * np + p], 0.94f, 0.12f);
+            ++checked;
+        }
+    }
+    EXPECT_GT(checked, 0);
+
+    // Indoor views with only {0, 255} masks and textured walls fall back to closed black.
+    auto indoor = unmasked_views;
+    for (size_t i = 0; i < indoor.size(); ++i) {
+        indoor[i].mask_u8.assign(static_cast<size_t>(indoor[i].width * indoor[i].height), 255);
+        for (size_t p = 0; p < indoor[i].rgb_hwc.size(); p += 3) {
+            const float pat = (((p / 3 + i * 5) & 1u) ? 0.38f : 0.14f);
+            indoor[i].rgb_hwc[p + 0] = pat;
+            indoor[i].rgb_hwc[p + 1] = pat;
+            indoor[i].rgb_hwc[p + 2] = pat;
+            if ((p / 3) % 7 == 0)
+                indoor[i].mask_u8[p / 3] = 0;
+        }
+    }
+    BackgroundSH indoor_sky(3);
+    const auto indoor_summary = indoor_sky.fit_parallax_prior_from_views(indoor);
+    EXPECT_TRUE(indoor_summary.closed_scene);
+    EXPECT_TRUE(indoor_sky.is_closed_black());
+}
+
+TEST(BackgroundShTest, CubemapForwardBackwardMatchCentralDifferencesAndZeroSkySkip) {
+    constexpr int kRes = 4;
+    const auto cam = make_camera(test_rot());
+    const auto dirs = host_directions(*cam);
+    const size_t n = dirs.size();
+
+    BackgroundSH sky_bg(3, {.cubemap_res = kRes});
+    std::vector<double> coeffs(48, 0.0);
+    coeffs[0] = 0.2;
+    coeffs[1] = 0.3;
+    coeffs[2] = 0.4;
+    sky_bg.set_coefficient_values(std::vector<float>(coeffs.begin(), coeffs.end()));
+
+    std::vector<float> cube(6 * kRes * kRes * 3, 0.0f);
+    for (size_t i = 0; i < cube.size(); ++i)
+        cube[i] = 0.08f * std::sin(static_cast<float>(i) * 0.27f + 0.1f);
+    sky_bg.set_cubemap_residual_values(cube);
+
+    // Forward matches SH + bilinear cubemap evaluation.
+    Tensor out;
+    sky_bg.render(*cam, out);
+    const auto rendered = out.cpu().to_vector();
+    const auto sh_raw = host_raw(dirs, coeffs);
+    for (size_t p = 0; p < n; ++p) {
+        float delta[3]{};
+        lfs::core::eval_skybox_cubemap_bilinear(
+            cube.data(), kRes, static_cast<float>(dirs[p].x), static_cast<float>(dirs[p].y),
+            static_cast<float>(dirs[p].z), delta);
+        for (int c = 0; c < 3; ++c) {
+            const float expected = std::max(static_cast<float>(sh_raw[c * n + p]) + delta[c], 0.0f);
+            EXPECT_NEAR(rendered[c * n + p], expected, 1e-5f);
+        }
+    }
+
+    // Cubemap backward matches central differences under SegmentAndIgnore.
+    std::vector<float> mask_v(n, 0.5f);
+    std::vector<float> gt(3 * n, 0.0f);
+    for (size_t p = 0; p < n; ++p) {
+        for (size_t c = 0; c < 3; ++c)
+            gt[c * n + p] = std::clamp(rendered[c * n + p] + ((p + c) % 2 == 0 ? 0.12f : -0.09f), 0.0f, 1.0f);
+    }
+    const Tensor mask_t = Tensor::from_vector(mask_v, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    const Tensor gt_t = Tensor::from_vector(gt, {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+    constexpr double kSkyPhotoWeight = 2.0;
+    const auto eval_loss = [&](const std::vector<float>& cvec) {
+        double loss = 0.0;
+        const double sky_scale = kSkyPhotoWeight / (3.0 * static_cast<double>(n));
+        for (size_t p = 0; p < n; ++p) {
+            float delta[3]{};
+            lfs::core::eval_skybox_cubemap_bilinear(
+                cvec.data(), kRes, static_cast<float>(dirs[p].x), static_cast<float>(dirs[p].y),
+                static_cast<float>(dirs[p].z), delta);
+            for (size_t c = 0; c < 3; ++c) {
+                const double pred = std::max(sh_raw[c * n + p] + static_cast<double>(delta[c]), 0.0);
+                const double d = pred - static_cast<double>(gt[c * n + p]);
+                const double ad = std::abs(d);
+                const double huber = ad <= 0.05 ? (10.0 * d * d) : (ad - 0.025);
+                loss += sky_scale * huber;
+            }
+        }
+        return loss;
+    };
+
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, mask_t, static_cast<float>(kSkyPhotoWeight));
+    const auto cube_grad = sky_bg.cubemap_grad().cpu().to_vector();
+    double sum_abs_grad = 0.0;
+    for (const float v : cube_grad)
+        sum_abs_grad += std::abs(v);
+    EXPECT_GT(sum_abs_grad, 1e-4);
+
+    constexpr float eps = 5e-4f;
+    for (size_t i = 0; i < cube.size(); i += 7) {
+        auto plus = cube, minus = cube;
+        plus[i] += eps;
+        minus[i] -= eps;
+        const double fd = (eval_loss(plus) - eval_loss(minus)) / (2.0 * static_cast<double>(eps));
+        EXPECT_NEAR(cube_grad[i], static_cast<float>(fd), 2e-4f * std::abs(static_cast<float>(fd)) + 5e-5f)
+            << "texel_elem=" << i;
+    }
+
+    // Zero-sky observation frame: backward_segment_and_ignore on Keep-only mask + step() leaves state intact.
+    const auto sh_before = sky_bg.values().cpu().to_vector();
+    const auto cube_before = sky_bg.cubemap_values().cpu().to_vector();
+    const Tensor all_keep = Tensor::full({static_cast<size_t>(kH), static_cast<size_t>(kW)}, 255.0f, Device::CUDA).to(DataType::UInt8);
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, all_keep, static_cast<float>(kSkyPhotoWeight), 2);
+    sky_bg.step();
+    EXPECT_EQ(sky_bg.values().cpu().to_vector(), sh_before);
+    EXPECT_EQ(sky_bg.cubemap_values().cpu().to_vector(), cube_before);
+}
+
+TEST(BackgroundShTest, CubemapCrossFaceLaplacianAndErosionFilterWork) {
+    constexpr int kRes = 4;
+    BackgroundSH sky_bg(3, {.cubemap_res = kRes, .lambda_cube_l2 = 0.0f, .lambda_cube_lap = 500.0f});
+    std::vector<float> cube(6 * kRes * kRes * 3, 0.0f);
+    // Face 0 (+X) at (x=0, y=1) shares an edge across s=-1 with Face 4 (+Z) at (x=3, y=1).
+    const size_t face0_edge = ((0 * kRes + 1) * kRes + 0) * 3;
+    const size_t face4_edge = ((4 * kRes + 1) * kRes + (kRes - 1)) * 3;
+    cube[face4_edge + 0] = 1.0f;
+    sky_bg.set_cubemap_residual_values(cube);
+
+    sky_bg.zero_grad();
+    sky_bg.step();
+    const auto updated = sky_bg.cubemap_residual_values();
+    EXPECT_GT(updated[face0_edge + 0], 1e-4f) << "face 0 border texel should diffuse across cube edge from face 4";
+
+    // Erosion radius=2 rejects a 3x3 segment island surrounded by Keep (255), while accepting a >=5x5 interior.
+    const auto cam = make_camera(test_rot(), 16, 16);
+    std::vector<uint8_t> small_island(16 * 16, 255);
+    for (int y = 6; y <= 8; ++y)
+        for (int x = 6; x <= 8; ++x)
+            small_island[static_cast<size_t>(y * 16 + x)] = 128;
+    const Tensor island_t = Tensor::from_vector(
+                                std::vector<float>(small_island.begin(), small_island.end()), {16, 16}, Device::CUDA)
+                                .to(DataType::UInt8);
+    const Tensor gt_t = Tensor::full({3, 16, 16}, 0.9f, Device::CUDA);
+
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, island_t, 1.0f, 2);
+    for (const float gv : sky_bg.grad().to_vector())
+        EXPECT_EQ(gv, 0.0f);
+
+    std::vector<uint8_t> wide_patch(16 * 16, 255);
+    for (int y = 4; y <= 10; ++y)
+        for (int x = 4; x <= 10; ++x)
+            wide_patch[static_cast<size_t>(y * 16 + x)] = 128;
+    const Tensor wide_t = Tensor::from_vector(
+                              std::vector<float>(wide_patch.begin(), wide_patch.end()), {16, 16}, Device::CUDA)
+                              .to(DataType::UInt8);
+    sky_bg.zero_grad();
+    sky_bg.backward_segment_and_ignore(*cam, gt_t, wide_t, 1.0f, 2);
+    EXPECT_NE(sky_bg.grad().to_vector()[0], 0.0f);
 }

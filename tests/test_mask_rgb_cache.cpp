@@ -338,4 +338,59 @@ namespace {
         EXPECT_TRUE(std::all_of(third.begin(), third.end(), [](float value) { return value == 0.f; }));
         EXPECT_NE(first, third);
     }
+
+    TEST_F(MaskRgbCache, SegmentAndIgnoreKeepSegmentBandPreservesSkyRgbAndFillsIgnore) {
+        const auto dir = temp.path / "seg-ignore-sky";
+        std::filesystem::create_directories(dir);
+        std::vector<uint8_t> mask(width * height, 255);
+        std::vector<uint8_t> rgb(width * height * 3, 0);
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                const size_t px = y * width + x;
+                if (x < 32) {
+                    mask[px] = 0; // Ignore
+                    rgb[px * 3 + 0] = 240;
+                    rgb[px * 3 + 1] = 20;
+                    rgb[px * 3 + 2] = 210;
+                } else if (x < 64) {
+                    mask[px] = 128; // Segment (sky)
+                    rgb[px * 3 + 0] = 45;
+                    rgb[px * 3 + 1] = 135;
+                    rgb[px * 3 + 2] = 230;
+                } else {
+                    mask[px] = 255; // Keep (foreground)
+                    rgb[px * 3 + 0] = 180;
+                    rgb[px * 3 + 1] = 170;
+                    rgb[px * 3 + 2] = 160;
+                }
+            }
+        }
+        ASSERT_TRUE(save_png(dir / "mask.png", mask.data(), width, height, 1, 8, 0));
+        ASSERT_TRUE(save_png(dir / "img.png", rgb.data(), width, height, 3, 8, 0));
+
+        lfs::io::PipelinedImageLoader loader(config());
+        lfs::io::ImageRequest req;
+        req.sequence_id = 0;
+        req.path = dir / "img.png";
+        req.mask_path = dir / "mask.png";
+        req.fill_masked_rgb = true;
+        req.mask_keep_high_band = true;
+        req.mask_keep_segment_band = true;
+        loader.prefetch({req});
+        auto ready = loader.get();
+        ASSERT_TRUE(ready.error.empty()) << ready.error;
+        const auto img = ready.tensor.to(DataType::Float32).cpu().to_vector();
+        const size_t n = width * height;
+        ASSERT_EQ(img.size(), 3 * n);
+
+        // Segment (128) pixel keeps its true sky color (not replaced by Keep color or ignored).
+        const size_t sky_px = 40 * width + 48;
+        EXPECT_NEAR(img[0 * n + sky_px], 45.0f / 255.0f, 1e-2f);
+        EXPECT_NEAR(img[1 * n + sky_px], 135.0f / 255.0f, 1e-2f);
+        EXPECT_NEAR(img[2 * n + sky_px], 230.0f / 255.0f, 1e-2f);
+
+        // Ignore (0) pixel must NOT retain its original magenta [240, 20, 210].
+        const size_t ign_px = 40 * width + 10;
+        EXPECT_LT(img[0 * n + ign_px], 0.8f);
+    }
 } // namespace

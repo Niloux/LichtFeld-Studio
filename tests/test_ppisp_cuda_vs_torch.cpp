@@ -134,11 +134,11 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
             auto rgi = torch::stack({r, g, intensity}, 0).reshape({3, -1});
             rgi = torch::matmul(H, rgi).reshape({3, height, width});
 
-            const auto scale = intensity / (rgi[2].clamp_min(0.0f) + 1e-5f);
-            rgi = rgi * scale.unsqueeze(0);
-
-            const auto r_out = rgi[0], g_out = rgi[1];
-            rgb = torch::stack({r_out, g_out, rgi[2] - r_out - g_out}, 0);
+            const auto z_floor = 1.0e-4f * intensity.abs() + 1.0e-8f;
+            const auto scale = intensity / torch::maximum(rgi[2], z_floor);
+            const auto r_out = rgi[0] * scale;
+            const auto g_out = rgi[1] * scale;
+            rgb = torch::stack({r_out, g_out, intensity - r_out - g_out}, 0);
         }
 
         if (camera_idx >= 0) {
@@ -283,7 +283,11 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
                                                   params.crf, rgb, camera, 0);
             (expected * weights).sum().backward();
             const auto actual = runCudaBackward(params, rgb, weights, 1, 5, camera, 0);
-            EXPECT_LT((actual.rgb_in - rgb.grad()).abs().max().item<float>(), BACKWARD_ATOL);
+            // Columns 0..3 (normal & clipped radiance) match within BACKWARD_ATOL;
+            // sub-1e-8 radiance (col 4) amplified through fast-math CRF __powf matches within 5 * BACKWARD_ATOL.
+            EXPECT_LT((actual.rgb_in.slice(2, 0, 4) - rgb.grad().slice(2, 0, 4)).abs().max().item<float>(),
+                      BACKWARD_ATOL);
+            EXPECT_LT((actual.rgb_in - rgb.grad()).abs().max().item<float>(), 5.0f * BACKWARD_ATOL);
             EXPECT_LT((actual.exposure - params.exposure.grad()).abs().max().item<float>(), BACKWARD_ATOL);
             EXPECT_LT((actual.color - params.color.grad()).abs().max().item<float>(), BACKWARD_ATOL);
             if (camera >= 0) {
@@ -562,6 +566,122 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
             EXPECT_TRUE(abs_diff < 2.5e-2f ||
                         abs_diff <= 5e-2f * std::max({std::abs(analytical), std::abs(numerical), 1e-6f}))
                 << "rgb[" << i << "] analytical=" << analytical << " numerical=" << numerical;
+        }
+    }
+
+    TEST_F(PPISPCudaVsTorchTest, SkipCrfPreservesHdrAndZeroesCrfGrads) {
+        auto params = createParams(1, 1, DEFAULT_SEED);
+        params.exposure.fill_(0.5f);
+        params.vignetting.zero_();
+        params.color.zero_();
+        // Set non-identity CRF to verify it is skipped when apply_crf == false.
+        params.crf.fill_(1.2f);
+
+        const auto rgb_in = torch::tensor({{0.2f, 1.8f, 0.0f, 3.0f},
+                                           {0.5f, 1.5f, 0.4f, 0.2f},
+                                           {0.8f, 2.2f, 0.9f, 0.1f}},
+                                          GPU_F32)
+                                .reshape({3, 1, 4});
+        const float scale = std::exp2(0.5f);
+
+        // camera_idx = -1: pure HDR exposure/color without display clamp.
+        auto rgb_out_hdr = torch::empty_like(rgb_in);
+        lfs::training::kernels::launch_ppisp_forward_chw(
+            params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(), params.color.data_ptr<float>(),
+            params.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), rgb_out_hdr.data_ptr<float>(), 1, 4, 1, 1, -1, 0,
+            nullptr, false);
+        cudaDeviceSynchronize();
+        EXPECT_NEAR(rgb_out_hdr[0][0][1].item<float>(), 1.8f * scale, 1e-5f);
+        EXPECT_GT(rgb_out_hdr[0][0][1].item<float>(), 1.0f);
+        EXPECT_NEAR(rgb_out_hdr[0][0][3].item<float>(), 3.0f * scale, 1e-5f);
+
+        // camera_idx = 0 with apply_crf == false: skips nonlinear CRF math while keeping the [0, 1] display clamp.
+        auto rgb_out_clamped = torch::empty_like(rgb_in);
+        lfs::training::kernels::launch_ppisp_forward_chw(
+            params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(), params.color.data_ptr<float>(),
+            params.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), rgb_out_clamped.data_ptr<float>(), 1, 4, 1, 1, 0, 0,
+            nullptr, false);
+        cudaDeviceSynchronize();
+        EXPECT_NEAR(rgb_out_clamped[0][0][0].item<float>(), 0.2f * scale, 1e-5f);
+        EXPECT_NEAR(rgb_out_clamped[0][0][1].item<float>(), 1.0f, 1e-5f);
+
+        auto grad_out = torch::ones_like(rgb_in);
+        BackwardGrads g{
+            torch::zeros_like(rgb_in),
+            torch::zeros_like(params.exposure),
+            torch::zeros_like(params.vignetting),
+            torch::zeros_like(params.color),
+            torch::zeros_like(params.crf),
+        };
+        lfs::training::kernels::launch_ppisp_backward_chw(
+            params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(), params.color.data_ptr<float>(),
+            params.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), grad_out.data_ptr<float>(),
+            g.exposure.data_ptr<float>(), g.vignetting.data_ptr<float>(), g.color.data_ptr<float>(),
+            g.crf.data_ptr<float>(), g.rgb_in.data_ptr<float>(), 1, 4, 1, 1, 0, 0, nullptr, false);
+        cudaDeviceSynchronize();
+
+        EXPECT_EQ(g.crf.abs().max().item<float>(), 0.0f);
+        EXPECT_NEAR(g.rgb_in[0][0][0].item<float>(), scale, 1e-5f);
+        EXPECT_FLOAT_EQ(g.rgb_in[0][0][1].item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(g.rgb_in[0][0][3].item<float>(), 0.0f);
+    }
+
+    TEST_F(PPISPCudaVsTorchTest, HomographyConservesIntensityAndMatchesFiniteDifferences) {
+        auto params = createParams(1, 1, DEFAULT_SEED + 7);
+        params.exposure.zero_();
+        params.vignetting.zero_();
+        params.crf.zero_();
+        // Exercise dark, mid, bright, and near-pole regimes with camera_idx = -1 (no display clamp).
+        const auto rgb_in = torch::tensor({{1e-4f, 0.5f, 2.5f, 0.02f},
+                                           {2e-4f, 0.3f, 1.5f, 0.80f},
+                                           {3e-4f, 0.2f, 0.8f, 0.10f}},
+                                          GPU_F32)
+                                .reshape({3, 1, 4});
+
+        auto forward_no_crf = [&](const torch::Tensor& x, const torch::Tensor& c) {
+            auto out = torch::empty_like(x);
+            lfs::training::kernels::launch_ppisp_forward_chw(
+                params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(), c.data_ptr<float>(),
+                params.crf.data_ptr<float>(), x.data_ptr<float>(), out.data_ptr<float>(), 1, 4, 1, 1, -1, 0,
+                nullptr, false);
+            cudaDeviceSynchronize();
+            return out;
+        };
+
+        const auto out = forward_no_crf(rgb_in, params.color);
+        const auto intensity_in = rgb_in.sum(0);
+        const auto intensity_out = out.sum(0);
+        EXPECT_LT((intensity_out - intensity_in).abs().max().item<float>(), 1e-6f);
+
+        auto grad_out = torch::tensor({{0.3f, -0.7f, 1.1f, 0.5f},
+                                       {-0.4f, 0.9f, -0.2f, 1.3f},
+                                       {0.8f, 0.2f, -0.6f, -0.4f}},
+                                      GPU_F32)
+                            .reshape({3, 1, 4});
+        auto grad_rgb = torch::zeros_like(rgb_in);
+        auto grad_exp = torch::zeros_like(params.exposure);
+        auto grad_vig = torch::zeros_like(params.vignetting);
+        auto grad_color = torch::zeros_like(params.color);
+        auto grad_crf = torch::zeros_like(params.crf);
+        lfs::training::kernels::launch_ppisp_backward_chw(
+            params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(), params.color.data_ptr<float>(),
+            params.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), grad_out.data_ptr<float>(),
+            grad_exp.data_ptr<float>(), grad_vig.data_ptr<float>(), grad_color.data_ptr<float>(),
+            grad_crf.data_ptr<float>(), grad_rgb.data_ptr<float>(), 1, 4, 1, 1, -1, 0, nullptr, false);
+        cudaDeviceSynchronize();
+
+        constexpr float kEps = 2e-3f;
+        for (int i = 0; i < 8; ++i) {
+            auto cp = params.color.clone();
+            auto cm = params.color.clone();
+            cp[0][i] += kEps;
+            cm[0][i] -= kEps;
+            const double lp = (forward_no_crf(rgb_in, cp) * grad_out).sum().item<double>();
+            const double lm = (forward_no_crf(rgb_in, cm) * grad_out).sum().item<double>();
+            const float num = static_cast<float>((lp - lm) / (2.0 * kEps));
+            const float ana = grad_color[0][i].item<float>();
+            EXPECT_NEAR(ana, num, std::max(5e-4f, 1e-3f * std::max(std::abs(ana), std::abs(num))))
+                << "color param " << i;
         }
     }
 

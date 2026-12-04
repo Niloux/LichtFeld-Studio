@@ -8,7 +8,7 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D u_environment;
 layout(set = 0, binding = 1) uniform SkyboxShUniform {
     vec4 coeffs[16]; // xyz = RGB SH coeff k, w = unused
-    ivec4 meta;      // x = degree (0..3)
+    ivec4 meta;      // x = degree (0..3), y = cubemap_res (0 = off)
 } u_skybox;
 
 layout(push_constant) uniform EnvPush {
@@ -34,7 +34,7 @@ vec3 aces_tonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-vec3 eval_skybox_sh(vec3 d) {
+vec3 eval_skybox_sh_raw(vec3 d) {
     int deg = clamp(u_skybox.meta.x, 0, 3);
     vec3 rgb = vec3(0.5) + u_skybox.coeffs[0].rgb * 0.28209479177387814;
     if (deg >= 1) {
@@ -65,7 +65,51 @@ vec3 eval_skybox_sh(vec3 d) {
             rgb += u_skybox.coeffs[15].rgb * (-0.5900435899266435 * d.x * (xx - 3.0 * yy));
         }
     }
-    return max(rgb, vec3(0.0));
+    return rgb;
+}
+
+void cubemap_face_uv(vec3 d, out int face, out vec2 fuv) {
+    float ax = abs(d.x);
+    float ay = abs(d.y);
+    float az = abs(d.z);
+    float ma = 1.0;
+    float sc = 0.0;
+    float tc = 0.0;
+    if (ax >= ay && ax >= az) {
+        ma = max(ax, 1e-20);
+        if (d.x >= 0.0) {
+            face = 0;
+            sc = -d.z;
+            tc = -d.y;
+        } else {
+            face = 1;
+            sc = d.z;
+            tc = -d.y;
+        }
+    } else if (ay >= az) {
+        ma = max(ay, 1e-20);
+        if (d.y >= 0.0) {
+            face = 2;
+            sc = d.x;
+            tc = d.z;
+        } else {
+            face = 3;
+            sc = d.x;
+            tc = -d.z;
+        }
+    } else {
+        ma = max(az, 1e-20);
+        if (d.z >= 0.0) {
+            face = 4;
+            sc = d.x;
+            tc = -d.y;
+        } else {
+            face = 5;
+            sc = -d.x;
+            tc = -d.y;
+        }
+    }
+    fuv = clamp(0.5 * (vec2(sc, tc) / ma + vec2(1.0)), vec2(0.0), vec2(1.0));
 }
 
 vec3 ray_direction_local() {
@@ -99,7 +143,18 @@ void main() {
 
     vec3 color;
     if (push.flags.y > 0.5) {
-        color = eval_skybox_sh(world_dir);
+        vec3 rgb = eval_skybox_sh_raw(world_dir);
+        if (u_skybox.meta.y > 0) {
+            int face;
+            vec2 fuv;
+            cubemap_face_uv(world_dir, face, fuv);
+            float r = float(u_skybox.meta.y);
+            float half_texel = 0.5 / r;
+            vec2 clamped = clamp(fuv, vec2(half_texel), vec2(1.0 - half_texel));
+            vec2 strip_uv = vec2((float(face) + clamped.x) / 6.0, clamped.y);
+            rgb += textureLod(u_environment, strip_uv, 0.0).rgb;
+        }
+        color = max(rgb, vec3(0.0));
         color = max(color * exp2(push.viewport_exposure.z), vec3(0.0));
     } else {
         vec2 uv = environment_uv(world_dir);

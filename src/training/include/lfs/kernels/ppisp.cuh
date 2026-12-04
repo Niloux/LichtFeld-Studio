@@ -10,7 +10,8 @@ namespace lfs::training::kernels {
     void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
                                   const float* color_params, const float* crf_params, const float* rgb_in,
                                   float* rgb_out, int height, int width, int num_cameras, int num_frames,
-                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                  bool apply_crf = true);
 
     // Forward pass on a full-width row band [y_offset, y_offset + band_height) of an
     // image with full_height rows; vignetting uses full-image coordinates so banded
@@ -19,12 +20,13 @@ namespace lfs::training::kernels {
                                          const float* color_params, const float* crf_params, const float* rgb_in,
                                          float* rgb_out, int band_height, int width, int y_offset, int full_height,
                                          int num_cameras, int num_frames, int camera_idx, int frame_idx,
-                                         cudaStream_t stream = nullptr);
+                                         cudaStream_t stream = nullptr, bool apply_crf = true);
 
     // Takes a photo back to what the forward pass was given.
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* crf_params, const float* rgb_in, float* rgb_out, int height, int width,
-                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                  bool apply_crf = true);
 
     // Backward pass (CHW layout)
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
@@ -32,7 +34,8 @@ namespace lfs::training::kernels {
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                   bool apply_crf = true);
 
     // Adam optimizer update
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,

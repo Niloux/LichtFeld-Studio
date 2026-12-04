@@ -578,3 +578,352 @@ TEST(SphericalBetaSplatTest, FixedGeometryTrainsSbParamsAndResetsSbStartIter) {
     EXPECT_EQ(model.opacity_raw().cpu().to_vector(), opacity_before);
     EXPECT_NE(model.sb_params_raw().cpu().to_vector(), sb_before);
 }
+
+TEST(SphericalBetaSplatTest, FusedSbJointAdamMatchesUnfusedAndAllocatesNoGrad) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    constexpr int n = 512;
+    constexpr int sb_lobes = 2;
+    constexpr int stride = 4;
+    constexpr float min_beta = 0.25f;
+    constexpr float color_reg = 0.01f;
+
+    auto init_sb = [&](SplatData& m) {
+        std::vector<float> h(static_cast<size_t>(n) * sb_lobes * 6);
+        for (int i = 0; i < n; ++i) {
+            for (int l = 0; l < sb_lobes; ++l) {
+                const size_t off = (static_cast<size_t>(i) * sb_lobes + l) * 6;
+                h[off + 0] = -0.3f + 0.02f * static_cast<float>((i + l) % 13);
+                h[off + 1] = 0.1f + 0.015f * static_cast<float>((i * 3 + l) % 11);
+                h[off + 2] = 0.2f - 0.01f * static_cast<float>((i * 5 + l) % 7);
+                h[off + 3] = 0.4f + 0.1f * static_cast<float>(l);
+                h[off + 4] = -0.8f + 0.2f * static_cast<float>(i % 5);
+                h[off + 5] = 0.5f + 0.25f * static_cast<float>((i + l) % 4);
+            }
+        }
+        auto t = Tensor::from_vector(h, {static_cast<size_t>(n), static_cast<size_t>(sb_lobes * 6)}, Device::CUDA);
+        ASSERT_EQ(cudaMemcpy(m.sb_params_raw().data_ptr(), t.data_ptr(), h.size() * sizeof(float), cudaMemcpyDeviceToDevice),
+                  cudaSuccess);
+    };
+
+    auto ref_model = make_test_splat(n, sb_lobes, min_beta);
+    auto fused_model = make_test_splat(n, sb_lobes, min_beta);
+    init_sb(ref_model);
+    init_sb(fused_model);
+
+    std::vector<float> vc_h(static_cast<size_t>(n) * stride, 0.0f);
+    std::vector<float> dirs_h(static_cast<size_t>(n) * 3, 0.0f);
+    std::vector<float> bp_h(static_cast<size_t>(n), 0.0f);
+    for (int i = 0; i < n; ++i) {
+        dirs_h[i * 3 + 0] = 0.3f + 0.1f * std::sin(static_cast<float>(i) * 0.17f);
+        dirs_h[i * 3 + 1] = -0.2f + 0.15f * std::cos(static_cast<float>(i) * 0.23f);
+        dirs_h[i * 3 + 2] = 0.9f;
+        const bool visible = (i % 4 != 0);
+        bp_h[i] = visible ? 0.5f : 0.0f;
+        if (visible) {
+            vc_h[i * stride + 0] = 0.05f * std::sin(static_cast<float>(i) * 0.31f);
+            vc_h[i * stride + 1] = -0.04f * std::cos(static_cast<float>(i) * 0.19f);
+            vc_h[i * stride + 2] = 0.03f * std::sin(static_cast<float>(i) * 0.11f + 0.5f);
+            vc_h[i * stride + 3] = 0.123f; // depth channel should be ignored
+        }
+    }
+    const auto v_colors = Tensor::from_vector(vc_h, {static_cast<size_t>(n), stride}, Device::CUDA);
+    const auto dirs = Tensor::from_vector(dirs_h, {static_cast<size_t>(n), 3}, Device::CUDA);
+    const auto blend_peak = Tensor::from_vector(bp_h, {static_cast<size_t>(n)}, Device::CUDA);
+    auto v_means_ref = Tensor::zeros({static_cast<size_t>(n), 3}, Device::CUDA);
+    auto v_means_fused = Tensor::zeros({static_cast<size_t>(n), 3}, Device::CUDA);
+
+    AdamConfig cfg;
+    cfg.lr = 1e-2f;
+    cfg.param_lrs["sb_params"] = 1e-2;
+
+    AdamOptimizer ref_opt(ref_model, cfg);
+    AdamOptimizer fused_opt(fused_model, cfg);
+    ref_opt.set_sb_constraints(0, min_beta, color_reg);
+    fused_opt.set_sb_constraints(0, min_beta, color_reg);
+
+    auto& ref_sb_grad = ref_opt.get_grad(ParamType::SbParams);
+    ref_sb_grad.zero_();
+    gsplat_lfs::launch_spherical_beta_bwd_kernel(
+        dirs.ptr<float>(),
+        ref_model.sb_params_raw().ptr<float>(),
+        v_colors.ptr<float>(),
+        static_cast<uint32_t>(sb_lobes),
+        1u,
+        static_cast<uint32_t>(n),
+        static_cast<uint32_t>(stride),
+        ref_sb_grad.ptr<float>(),
+        v_means_ref.ptr<float>(),
+        nullptr);
+    ref_opt.set_gut_regularization(GutRegularizationConfig{.blend_peak = blend_peak.ptr<float>()});
+    ref_opt.step(1, false);
+
+    ASSERT_TRUE(fused_opt.step_gut_fused_sb(
+        1, v_colors.ptr<float>(), dirs.ptr<float>(),
+        v_means_fused.ptr<float>(), stride, blend_peak.ptr<float>(), nullptr));
+    fused_opt.step(1, false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto* fused_state = fused_opt.get_state(ParamType::SbParams);
+    ASSERT_NE(fused_state, nullptr);
+    EXPECT_FALSE(fused_state->grad.is_valid());
+    EXPECT_EQ(fused_state->joint_bits, 8);
+    EXPECT_EQ(fused_opt.get_step_count(ParamType::SbParams), 1);
+
+    const auto ref_sb_h = ref_model.sb_params_raw().cpu().to_vector();
+    const auto fused_sb_h = fused_model.sb_params_raw().cpu().to_vector();
+    ASSERT_EQ(ref_sb_h.size(), fused_sb_h.size());
+    for (size_t i = 0; i < ref_sb_h.size(); ++i) {
+        EXPECT_NEAR(fused_sb_h[i], ref_sb_h[i], 1e-4f) << "sb idx=" << i;
+    }
+
+    const auto vm_ref_h = v_means_ref.cpu().to_vector();
+    const auto vm_fused_h = v_means_fused.cpu().to_vector();
+    ASSERT_EQ(vm_ref_h.size(), vm_fused_h.size());
+    for (size_t i = 0; i < vm_ref_h.size(); ++i) {
+        EXPECT_NEAR(vm_fused_h[i], vm_ref_h[i], 1e-5f) << "v_means idx=" << i;
+    }
+}
+
+TEST(SphericalBetaSplatTest, FusedSbLazySkipAndFlushMatchesDense) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    constexpr int n = 512; // 2 blocks of 256
+    constexpr int sb_lobes = 2;
+    constexpr float min_beta = 0.25f;
+
+    auto dense_model = make_test_splat(n, sb_lobes, min_beta);
+    auto lazy_model = make_test_splat(n, sb_lobes, min_beta);
+    {
+        const auto init = dense_model.sb_params_raw().cpu();
+        const auto t = init.cuda();
+        ASSERT_EQ(cudaMemcpy(lazy_model.sb_params_raw().data_ptr(), t.data_ptr(),
+                             init.bytes(), cudaMemcpyDeviceToDevice),
+                  cudaSuccess);
+    }
+
+    std::vector<float> dirs_h(static_cast<size_t>(n) * 3);
+    std::vector<float> vc_all_h(static_cast<size_t>(n) * 3);
+    std::vector<float> vc_block0_h(static_cast<size_t>(n) * 3, 0.0f);
+    for (int i = 0; i < n; ++i) {
+        dirs_h[i * 3 + 0] = 0.2f * std::sin(static_cast<float>(i) * 0.1f);
+        dirs_h[i * 3 + 1] = 0.2f * std::cos(static_cast<float>(i) * 0.1f);
+        dirs_h[i * 3 + 2] = 0.96f;
+        const float r = 0.04f * std::sin(static_cast<float>(i) * 0.21f + 0.3f);
+        const float g = -0.03f * std::cos(static_cast<float>(i) * 0.17f + 0.1f);
+        const float b = 0.025f * std::sin(static_cast<float>(i) * 0.13f + 0.7f);
+        vc_all_h[i * 3 + 0] = r;
+        vc_all_h[i * 3 + 1] = g;
+        vc_all_h[i * 3 + 2] = b;
+        if (i < 256) {
+            vc_block0_h[i * 3 + 0] = r;
+            vc_block0_h[i * 3 + 1] = g;
+            vc_block0_h[i * 3 + 2] = b;
+        }
+    }
+    const auto dirs = Tensor::from_vector(dirs_h, {static_cast<size_t>(n), 3}, Device::CUDA);
+    const auto vc_all = Tensor::from_vector(vc_all_h, {static_cast<size_t>(n), 3}, Device::CUDA);
+    const auto vc_block0 = Tensor::from_vector(vc_block0_h, {static_cast<size_t>(n), 3}, Device::CUDA);
+    const auto blend_peak = Tensor::full({static_cast<size_t>(n)}, 1.0f, Device::CUDA);
+
+    AdamConfig cfg;
+    cfg.lr = 1e-3f;
+    cfg.param_lrs["sb_params"] = 1e-3;
+    AdamOptimizer dense_opt(dense_model, cfg);
+    AdamOptimizer lazy_opt(lazy_model, cfg);
+    dense_opt.set_sb_constraints(0, min_beta, 0.0f);
+    lazy_opt.set_sb_constraints(0, min_beta, 0.0f);
+
+    auto run_dense_step = [&](const int iter, const Tensor& vc) {
+        auto& g = dense_opt.get_grad(ParamType::SbParams);
+        g.zero_();
+        gsplat_lfs::launch_spherical_beta_bwd_kernel(
+            dirs.ptr<float>(),
+            dense_model.sb_params_raw().ptr<float>(),
+            vc.ptr<float>(),
+            static_cast<uint32_t>(sb_lobes),
+            1u,
+            static_cast<uint32_t>(n),
+            3u,
+            g.ptr<float>(),
+            nullptr,
+            nullptr);
+        dense_opt.step(iter, false); // blend_peak == nullptr => dense update every block
+    };
+
+    for (int iter = 1; iter <= 101; ++iter) {
+        run_dense_step(iter, vc_all);
+        ASSERT_TRUE(lazy_opt.step_gut_fused_sb(
+            iter, vc_all.ptr<float>(), dirs.ptr<float>(),
+            nullptr, 3, blend_peak.ptr<float>(), nullptr));
+        lazy_opt.step(iter, false);
+    }
+    for (int iter = 102; iter <= 106; ++iter) {
+        run_dense_step(iter, vc_block0);
+        ASSERT_TRUE(lazy_opt.step_gut_fused_sb(
+            iter, vc_block0.ptr<float>(), dirs.ptr<float>(),
+            nullptr, 3, blend_peak.ptr<float>(), nullptr));
+        lazy_opt.step(iter, false);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto* sb_state = lazy_opt.get_state(ParamType::SbParams);
+    ASSERT_NE(sb_state, nullptr);
+    ASSERT_TRUE(sb_state->lazy_step.is_valid());
+    {
+        const auto ls_before = sb_state->lazy_step.cpu();
+        const int32_t* p = ls_before.ptr<int32_t>();
+        EXPECT_EQ(p[0], 106);
+        EXPECT_EQ(p[1], 101);
+    }
+
+    lazy_opt.flush_lazy_steps();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    {
+        const auto ls_after = sb_state->lazy_step.cpu();
+        const int32_t* p = ls_after.ptr<int32_t>();
+        EXPECT_EQ(p[0], 106);
+        EXPECT_EQ(p[1], 106);
+    }
+
+    const auto dense_h = dense_model.sb_params_raw().cpu().to_vector();
+    const auto lazy_h = lazy_model.sb_params_raw().cpu().to_vector();
+    ASSERT_EQ(dense_h.size(), lazy_h.size());
+    float max_abs_diff = 0.0f;
+    for (size_t i = 0; i < dense_h.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(lazy_h[i])) << "idx=" << i;
+        max_abs_diff = std::max(max_abs_diff, std::abs(lazy_h[i] - dense_h[i]));
+    }
+    EXPECT_LT(max_abs_diff, 5e-4f) << "max_abs_diff=" << max_abs_diff;
+}
+
+TEST(SphericalBetaSplatTest, SbParams8BitAndLegacy16BitCheckpointRoundTrip) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    constexpr int n = 64;
+    constexpr int sb_lobes = 2;
+    constexpr float min_beta = 0.25f;
+
+    auto model8 = make_test_splat(n, sb_lobes, min_beta);
+    AdamConfig cfg;
+    cfg.lr = 1e-2f;
+    cfg.param_lrs["sb_params"] = 1e-2;
+    AdamOptimizer opt8(model8, cfg);
+    opt8.set_sb_constraints(0, min_beta, 0.0f);
+
+    const auto vc = Tensor::full({static_cast<size_t>(n), 3}, 0.05f, Device::CUDA);
+    const auto dirs = Tensor::full({static_cast<size_t>(n), 3}, 0.5f, Device::CUDA);
+    ASSERT_TRUE(opt8.step_gut_fused_sb(1, vc.ptr<float>(), dirs.ptr<float>(), nullptr, 3, nullptr, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::stringstream ss8;
+    opt8.serialize(ss8);
+    AdamOptimizer reloaded8(model8, cfg);
+    reloaded8.set_sb_constraints(0, min_beta, 0.0f);
+    reloaded8.deserialize(ss8);
+    const auto* st8 = reloaded8.get_state(ParamType::SbParams);
+    ASSERT_NE(st8, nullptr);
+    EXPECT_EQ(st8->joint_bits, 8);
+    EXPECT_EQ(st8->exp_avg.shape(), TensorShape({static_cast<size_t>(n), static_cast<size_t>(sb_lobes * 6 * 2)}));
+    EXPECT_TRUE(reloaded8.step_gut_fused_sb(2, vc.ptr<float>(), dirs.ptr<float>(), nullptr, 3, nullptr, nullptr));
+
+    // Legacy 16-bit SbParams checkpoint round-trip.
+    auto model16 = make_test_splat(n, sb_lobes, min_beta);
+    AdamOptimizer opt16(model16, cfg);
+    opt16.set_sb_constraints(0, min_beta, 0.0f);
+    ASSERT_TRUE(opt16.step_gut_fused_sb(1, vc.ptr<float>(), dirs.ptr<float>(), nullptr, 3, nullptr, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    auto* st16_mut = opt16.get_state_mutable(ParamType::SbParams);
+    ASSERT_NE(st16_mut, nullptr);
+    st16_mut->joint_bits = 16;
+    st16_mut->exp_avg = Tensor::zeros(
+        {static_cast<size_t>(n), static_cast<size_t>(sb_lobes * 6 * 4)},
+        Device::CUDA, DataType::UInt8);
+    st16_mut->joint_bounds.zero_();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::stringstream ss16;
+    opt16.serialize(ss16);
+    AdamOptimizer reloaded16(model16, cfg);
+    reloaded16.set_sb_constraints(0, min_beta, 0.0f);
+    reloaded16.deserialize(ss16);
+    const auto* st16 = reloaded16.get_state(ParamType::SbParams);
+    ASSERT_NE(st16, nullptr);
+    EXPECT_EQ(st16->joint_bits, 16);
+    EXPECT_EQ(st16->exp_avg.shape(), TensorShape({static_cast<size_t>(n), static_cast<size_t>(sb_lobes * 6 * 4)}));
+
+    EXPECT_TRUE(reloaded16.step_gut_fused_sb(2, vc.ptr<float>(), dirs.ptr<float>(), nullptr, 3, nullptr, nullptr));
+    reloaded16.get_grad(ParamType::SbParams).fill_(0.1f);
+    reloaded16.step(3, false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(reloaded16.get_step_count(ParamType::SbParams), 3);
+}
+
+TEST(SphericalBetaSplatTest, FusedSbStepInitializesAfterEmptyPlaceholderState) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+
+    constexpr int n = 64;
+    constexpr int cap = 128;
+    constexpr int sb_lobes = 2;
+    constexpr float min_beta = 0.25f;
+
+    // Construct splat WITHOUT SB first, allocate_gradients puts an empty placeholder in states_["sb_params"].
+    auto model = make_test_splat(n, /*sb_lobes=*/0);
+    AdamConfig cfg;
+    cfg.lr = 1e-2f;
+    cfg.param_lrs["sb_params"] = 1e-2;
+    cfg.initial_capacity = cap;
+    AdamOptimizer opt(model, cfg);
+    opt.allocate_gradients(cap);
+
+    const auto* placeholder = opt.get_state(ParamType::SbParams);
+    ASSERT_NE(placeholder, nullptr);
+    EXPECT_FALSE(placeholder->exp_avg.is_valid());
+
+    // Now initialize Spherical Beta and run fused SB step directly without pre-calling get_grad.
+    model.init_spherical_beta(sb_lobes, min_beta);
+    opt.set_sb_constraints(1, min_beta, 0.0f);
+    ASSERT_TRUE(opt.can_fuse_gut_sb(1));
+
+    const auto sb_before = model.sb_params_raw().cpu().to_vector();
+    const auto vc = Tensor::full({static_cast<size_t>(n), 3}, 0.05f, Device::CUDA);
+    const auto dirs = Tensor::full({static_cast<size_t>(n), 3}, 0.5f, Device::CUDA);
+    ASSERT_TRUE(opt.step_gut_fused_sb(1, vc.ptr<float>(), dirs.ptr<float>(), nullptr, 3, nullptr, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto* st = opt.get_state(ParamType::SbParams);
+    ASSERT_NE(st, nullptr);
+    EXPECT_TRUE(st->is_joint());
+    EXPECT_EQ(st->joint_bits, 8);
+    ASSERT_TRUE(st->exp_avg.is_valid());
+    EXPECT_EQ(st->exp_avg.shape(), TensorShape({static_cast<size_t>(n), static_cast<size_t>(sb_lobes * 6 * 2)}));
+    EXPECT_FALSE(st->grad.is_valid());
+
+    const auto sb_after = model.sb_params_raw().cpu().to_vector();
+    bool any_changed = false;
+    for (size_t i = 0; i < sb_before.size(); ++i) {
+        if (std::abs(sb_after[i] - sb_before[i]) > 1e-6f) {
+            any_changed = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(any_changed);
+
+    // Also verify ensure_lazy_step_capacity shrinks & resets stale step_count on compaction.
+    Tensor lazy_step;
+    ensure_lazy_step_capacity(lazy_step, 512, 1024, Device::CUDA, 10, /*reset_all=*/true);
+    EXPECT_EQ(lazy_step.shape(), TensorShape({size_t{2}}));
+    ensure_lazy_step_capacity(lazy_step, 128, 1024, Device::CUDA, 42, /*reset_all=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(lazy_step.shape(), TensorShape({size_t{1}}));
+    EXPECT_EQ(lazy_step.cpu().ptr<int32_t>()[0], 42);
+}

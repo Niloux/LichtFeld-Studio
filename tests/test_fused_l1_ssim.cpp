@@ -16,6 +16,7 @@
 #include "lfs/kernels/l1_loss.cuh"
 #include "lfs/kernels/ssim.cuh"
 #include "masked_ssim_reference.hpp"
+#include "training/kernels/grad_alpha.hpp"
 #include "training/losses/photometric_loss.hpp"
 #include <cmath>
 #include <cuda_runtime.h>
@@ -937,4 +938,61 @@ TEST_F(FusedL1SSIMTest, DecoupledRawGradientAccumulatesIntoRenderGradient) {
     const auto masked_grads = masked_decoupled_fused_l1_ssim_backward(masked_ctx, masked_workspace);
     EXPECT_EQ(combined_gradient(masked_grads, masked_ctx).cpu().to_vector(),
               (masked_grads.grad_corrected + raw_gradient(masked_grads, masked_ctx)).cpu().to_vector());
+}
+
+TEST_F(MaskedFusedL1SSIMTest, MutualSaturationMaskZeroesOnlyJointHighlights) {
+    constexpr int H = 16, W = 16;
+    std::vector<float> pred_h(3 * H * W, 0.3f);
+    std::vector<float> gt_h(3 * H * W, 0.5f);
+    std::vector<float> existing_h(H * W, 0.75f);
+
+    // Region A (rows 0..3): both saturated -> masked to 0.
+    // Region B (rows 4..7): only pred saturated, gt = 0.5 -> keeps existing weight 0.75.
+    // Region C (rows 8..11): only gt saturated, pred = 0.3 -> keeps existing weight 0.75.
+    // Region D (rows 12..15): neither saturated -> keeps existing weight 0.75.
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const int i = y * W + x;
+            if (y < 4) {
+                pred_h[i] = 0.99f;
+                gt_h[H * W + i] = 1.0f;
+            } else if (y < 8) {
+                pred_h[2 * H * W + i] = 0.99f;
+            } else if (y < 12) {
+                gt_h[i] = 0.99f;
+            }
+        }
+    }
+
+    auto pred = Tensor::from_vector(pred_h, {1, 3, H, W}, Device::CUDA);
+    auto gt = Tensor::from_vector(gt_h, {1, 3, H, W}, Device::CUDA);
+    auto existing = Tensor::from_vector(existing_h, {H, W}, Device::CUDA);
+    auto out_mask = Tensor::empty({H, W}, Device::CUDA);
+
+    lfs::training::kernels::launch_apply_saturation_mask(
+        pred.ptr<float>(), gt.ptr<float>(), existing.ptr<float>(), out_mask.ptr<float>(),
+        H, W, 0.98f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto mask_vec = out_mask.cpu().to_vector();
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const float expected = (y < 4) ? 0.0f : 0.75f;
+            EXPECT_FLOAT_EQ(mask_vec[y * W + x], expected) << y << ", " << x;
+        }
+    }
+
+    // Mutually saturated region A produces zero photometric gradient when passed through masked fused L1+SSIM.
+    auto zero_sat = Tensor::zeros({H, W}, Device::CUDA);
+    // Keep only rows 0..3 as non-saturated test check: invert mask by setting only rows 0..3 weight=0 and others 0.
+    std::vector<float> only_a_h(H * W, 0.0f);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < W; ++x)
+            only_a_h[y * W + x] = mask_vec[y * W + x];
+    auto only_a = Tensor::from_vector(only_a_h, {H, W}, Device::CUDA);
+    MaskedFusedL1SSIMWorkspace ws;
+    auto [loss, ctx] = masked_fused_l1_ssim_forward(pred.squeeze(0), gt.squeeze(0), only_a, 0.2f, ws);
+    auto grad = masked_fused_l1_ssim_backward(ctx, ws);
+    EXPECT_FLOAT_EQ(loss.item<float>(), 0.0f);
+    EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
 }

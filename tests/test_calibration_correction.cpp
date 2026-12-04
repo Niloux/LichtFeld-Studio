@@ -65,7 +65,7 @@ TEST(CalibrationCorrectionTest, AngularDisplacementScalesWithResolutionAndUsesFu
         auto structure = photo.slice(0, 0, 1).squeeze(0), edge = structure;
         std::vector<float> bands(w * h);
         for (int i = 0; i < w * h; ++i)
-            bands[i] = static_cast<float>((i * 13) % 251);
+            bands[i] = static_cast<float>(1 + (i * 13) % 250);
         auto mask = Tensor::from_vector(bands, {size_t(h), size_t(w)}, Device::CUDA).to(DataType::UInt8);
         const auto out = fit.warp(0, 800.f / scale, 1200.f / scale, x0, y0, photo, tile, mask, structure, edge).to_vector();
         const auto mask_values = mask.to(DataType::Float32).to_vector(), edges = edge.to_vector(), ridges = structure.to_vector();
@@ -100,7 +100,7 @@ TEST(CalibrationCorrectionTest, MaskedTileEquationsMatchHostAndHaveFixedReductio
         for (int y = 1; y < th - 1; ++y)
             for (int x = 1; x < tw - 1; ++x) {
                 const int i = y * tw + x, p = (y + y0) * w + x + x0;
-                if (!mask[i])
+                if (!mask[i] || !mask[i - 1] || !mask[i + 1] || !mask[i - tw] || !mask[i + tw])
                     continue;
                 const bool counted = x >= margin && y >= margin && x < tw - margin && y < th - margin;
                 double q[5]{}, ss = 0;
@@ -664,4 +664,64 @@ TEST(CalibrationCorrectionTest, PriorsFollowThePhotoThroughTheField) {
                 EXPECT_NEAR(moved_normal[c * pw * ph + i], length > 0 ? blend[c] / std::sqrt(length) : 0.f, 1e-5)
                     << x << ", " << y;
         }
+}
+
+TEST(CalibrationCorrectionTest, MaskedCubicDoesNotBleedAcrossMaskEdge) {
+    constexpr int w = 24, h = 16;
+    std::vector<float> photo_data(3 * w * h, 0.2f), render_data(3 * w * h, 0.5f);
+    std::vector<float> mask_data(w * h, 1.f);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            if (x >= 12) {
+                mask_data[y * w + x] = 0.f;
+                for (int c = 0; c < 3; ++c)
+                    photo_data[(c * h + y) * w + x] = 100.f;
+            }
+        }
+    }
+    auto photo = Tensor::from_vector(photo_data, {3, h, w}, Device::CUDA);
+    auto render = Tensor::from_vector(render_data, {3, h, w}, Device::CUDA);
+    auto mask = Tensor::from_vector(mask_data, {h, w}, Device::CUDA);
+    CalibrationCorrection fit(1);
+    set_uniform(fit, 0.4f, 0.0f); // Shifts x=11 to 11.4, inside [11, 12] boundary cell.
+    Tensor structure, edge;
+    const auto warped = fit.warp(0, 1000, 1000, 0, 0, photo, render, mask, structure, edge).to_vector();
+    // Pixel (11, 8) must ignore masked x=12..13 taps and stay at 0.2 instead of bleeding toward 100.
+    EXPECT_NEAR(warped[8 * w + 11], 0.2f, 1e-5f);
+    // Pixel (13, 8) has all 4x4 taps masked (x>=12) so it falls back to render (0.5).
+    EXPECT_NEAR(warped[8 * w + 13], 0.5f, 1e-5f);
+}
+
+TEST(CalibrationCorrectionTest, MaskWarpingClampsAtPhotoBorder) {
+    constexpr int w = 24, h = 16;
+    auto photo = texture(w, h);
+    auto render = photo.clone();
+    std::vector<float> mask_data(w * h, 0.f);
+    for (int y = 0; y < h; ++y)
+        mask_data[y * w + (w - 1)] = 1.f;
+    auto mask = Tensor::from_vector(mask_data, {h, w}, Device::CUDA);
+    CalibrationCorrection fit(1);
+    set_uniform(fit, 3.0f, 0.0f); // Pushes right-edge pixel past w-1 (OOB).
+    Tensor structure, edge;
+    fit.warp(0, 1000, 1000, 0, 0, photo, render, mask, structure, edge);
+    const auto out_mask = mask.to_vector();
+    EXPECT_EQ(out_mask[8 * w + (w - 1)], 1.f);
+}
+
+TEST(CalibrationCorrectionTest, AccumulateSkipsPixelsAdjacentToMaskedNeighbors) {
+    constexpr int w = 32, h = 24;
+    auto photo = texture(w, h);
+    auto render = texture(w, h) * 0.8f;
+    auto gradient = Tensor::ones({3, h, w}, Device::CUDA) * 10.f;
+    // Alternating checkerboard mask: every pixel has a zero 4-neighbor, so accumulate must skip all pixels.
+    std::vector<float> checker(w * h, 0.f);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            checker[y * w + x] = ((x + y) % 2 == 0) ? 1.f : 0.f;
+    auto weight = Tensor::from_vector(checker, {h, w}, Device::CUDA);
+    CalibrationCorrection fit(1);
+    warp(fit, 0, photo, render, 1000, 1000);
+    fit.accumulate(render, gradient, weight, static_cast<float>(3 * w * h));
+    fit.update();
+    EXPECT_EQ(fit.field().to_vector(), std::vector<float>(162, 0.f));
 }

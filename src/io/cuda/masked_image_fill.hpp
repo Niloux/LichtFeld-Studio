@@ -11,6 +11,7 @@ namespace lfs::io {
         bool invert = false;
         float threshold = 0.f;
         bool keep_high_band = false;
+        bool keep_segment_band = false;
         int resize_factor = 1;
         int max_width = 0;
     };

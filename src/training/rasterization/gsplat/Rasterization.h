@@ -57,7 +57,9 @@ namespace gsplat_lfs {
         cudaStream_t stream = nullptr, TileRange tiles = {},
         float* median_depth = nullptr,
         const ScreenFootprint& footprint = {},
-        int32_t* median_ids = nullptr); // lets the micro-tile forward cull sub-tiles
+        int32_t* median_ids = nullptr, // lets the micro-tile forward cull sub-tiles
+        float* median_deltas = nullptr,
+        const int32_t* vis_gids = nullptr);
 
     /////////////////////////////////////////////////
     // rasterize_to_pixels_from_world_3dgs - Backward
@@ -120,7 +122,8 @@ namespace gsplat_lfs {
         float* blend_peak_out = nullptr,
         const RenderGradPlanes& grad_planes = {},
         bool edge_weight_fp16 = false,
-        const ExtraDepthBwd& extra_depth = {});
+        const ExtraDepthBwd& extra_depth = {},
+        const int32_t* vis_gids = nullptr);
 
     /////////////////////////////////////////////////
     // rasterize_to_indices_3dgs

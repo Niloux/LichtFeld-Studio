@@ -156,6 +156,9 @@ namespace lfs::core {
                 order(build.model->means_raw());
                 order(build.model->sh0_raw());
                 order(build.model->shN_raw());
+                if (build.model->shN_value_quantized()) {
+                    order(build.model->shN_value_bounds());
+                }
                 order(build.model->scaling_raw());
                 order(build.model->rotation_raw());
                 order(build.model->opacity_raw());

@@ -396,4 +396,55 @@ namespace {
         }
     }
 
+    TEST(ExportEnvCompositeSkyboxTest, SkyboxBandWithCubemapResidualMatchesCpuReference) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 12;
+        sky.cubemap_res = 4;
+        sky.cubemap_residual.resize(6 * 4 * 4 * 3);
+        for (size_t i = 0; i < sky.cubemap_residual.size(); ++i)
+            sky.cubemap_residual[i] = 0.14f * std::sin(static_cast<float>(i) * 0.37f);
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const auto rgb_gpu = Tensor::from_vector(rgb_host, {3, HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+        const auto alpha_gpu = Tensor::from_vector(alpha_host, {HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+        auto params = makeParams(false);
+
+        Tensor full_u8;
+        ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(sky, params, rgb_gpu, alpha_gpu, full_u8));
+        const auto full_cpu = full_u8.cpu();
+        const auto* gpu_px = full_cpu.ptr<uint8_t>();
+
+        const float exposure_factor = std::exp2(params.exposure);
+        const float rot_rad = glm::radians(params.rotation_degrees);
+        const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+        int max_diff = 0;
+        for (int y = 0; y < HEIGHT; ++y) {
+            for (int x = 0; x < WIDTH; ++x) {
+                auto dir = envmath::environmentWorldDirection(
+                    static_cast<float>(x), static_cast<float>(y),
+                    static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                    false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                    &params.camera_rotation[0][0], false);
+                dir = envmath::rotateAroundY(dir, rot_rad);
+                const glm::vec3 data_dir = glm::normalize(
+                    params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                const envmath::Vec3 bg{
+                    std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                    std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                    std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                const envmath::Vec3 blended = envmath::mix(bg, fg, alpha_host[idx]);
+                const uint8_t ref[3] = {quantizeU8(blended.x), quantizeU8(blended.y), quantizeU8(blended.z)};
+                for (int c = 0; c < 3; ++c)
+                    max_diff = std::max(max_diff, std::abs(static_cast<int>(gpu_px[idx * 3u + c]) -
+                                                           static_cast<int>(ref[c])));
+            }
+        }
+        EXPECT_LE(max_diff, 1);
+    }
+
 } // namespace

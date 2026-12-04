@@ -25,7 +25,12 @@ namespace lfs::core {
         ~VmmDeviceBuffer();
 
         [[nodiscard]] static Result<VmmDeviceBuffer> create(
-            std::size_t reservation_bytes, const char* label = nullptr);
+            std::size_t reservation_bytes,
+            const char* label = nullptr,
+            bool track_standalone_vmm = true);
+
+        [[nodiscard]] static std::size_t total_committed_bytes() noexcept;
+        [[nodiscard]] static std::size_t standalone_committed_bytes() noexcept;
 
         // Maps the missing prefix in chunks of at most `max_chunk_bytes`;
         // smaller chunks let decommit_tail hand back more of a tail.
@@ -75,6 +80,7 @@ namespace lfs::core {
         std::size_t granularity_bytes_ = kGranularityBytes;
         int device_ = 0;
         const char* label_ = nullptr;
+        bool track_standalone_vmm_ = true;
         std::vector<Chunk> chunks_;
     };
 

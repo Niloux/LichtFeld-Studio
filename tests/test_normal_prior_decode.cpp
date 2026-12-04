@@ -291,3 +291,57 @@ INSTANTIATE_TEST_SUITE_P(Formats, PipelinedNormalDecode,
                          ::testing::Combine(::testing::Values(NormalEncoding::Png8, NormalEncoding::Png16, NormalEncoding::Jpeg8,
                                                               NormalEncoding::Tiff8, NormalEncoding::Tiff16, NormalEncoding::TiffFloat),
                                             ::testing::Bool()));
+
+TEST(PriorResizeTest, SentinelZeroDepthAndNormalPreserveBoundaryWithoutRinging) {
+    using lfs::core::DataType;
+    using lfs::core::Device;
+    using lfs::core::Tensor;
+    using lfs::core::TensorShape;
+
+    // 4x6 depth prior with an abrupt step next to 0 sentinels, enlarged to 6x9 and then down to 5x7.
+    constexpr int H = 4, W = 6;
+    std::vector<float> depth_host(H * W, 0.0f);
+    for (int r = 0; r < H; ++r) {
+        for (int c = W / 2; c < W; ++c) {
+            depth_host[r * W + c] = 5.0f;
+        }
+    }
+    const auto depth = Tensor::from_vector(depth_host, TensorShape({size_t(H), size_t(W)}), Device::CUDA);
+    const auto fitted_depth = lfs::core::fit_depth_prior(depth, 6, 9, 5, 7).cpu().to_vector();
+    ASSERT_EQ(fitted_depth.size(), 5u * 7u);
+    for (const float v : fitted_depth) {
+        EXPECT_TRUE(std::isfinite(v));
+        EXPECT_GE(v, 0.0f);
+        EXPECT_LE(v, 5.0001f);
+        if (v > 0.0f) {
+            EXPECT_NEAR(v, 5.0f, 1e-4f);
+        }
+    }
+
+    // Normal prior with [0,0,0] left half (sentinel) and [0,0,-1] right half.
+    std::vector<float> normal_host(3 * H * W, 0.0f);
+    for (int r = 0; r < H; ++r) {
+        for (int c = W / 2; c < W; ++c) {
+            normal_host[2 * H * W + r * W + c] = -1.0f;
+        }
+    }
+    const auto normal = Tensor::from_vector(normal_host, TensorShape({3, size_t(H), size_t(W)}), Device::CUDA);
+    const auto fitted_normal = lfs::core::fit_normal_prior(normal, 6, 9, 5, 7).cpu().to_vector();
+    ASSERT_EQ(fitted_normal.size(), 3u * 5u * 7u);
+    for (int r = 0; r < 5; ++r) {
+        for (int c = 0; c < 7; ++c) {
+            const float x = fitted_normal[r * 7 + c];
+            const float y = fitted_normal[35 + r * 7 + c];
+            const float z = fitted_normal[70 + r * 7 + c];
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (len > 0.0f) {
+                EXPECT_NEAR(len, 1.0f, 1e-4f);
+                EXPECT_NEAR(z, -1.0f, 1e-4f);
+            } else {
+                EXPECT_FLOAT_EQ(x, 0.0f);
+                EXPECT_FLOAT_EQ(y, 0.0f);
+                EXPECT_FLOAT_EQ(z, 0.0f);
+            }
+        }
+    }
+}

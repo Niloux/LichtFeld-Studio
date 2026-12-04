@@ -248,6 +248,8 @@ namespace lfs::diagnostics {
         // Shared CUDA↔Vulkan scratch block (viewport arena external backing).
         // Separate from exportable_splat_bytes (C4); both form ledger root E.
         std::size_t shared_scratch_bytes = 0;
+        // Standalone CUDA VMM reservations (cuMemCreate outside LazyDeviceStorage).
+        std::size_t cuda_standalone_vmm_bytes = 0;
         std::size_t process_used = 0;
         std::size_t total_used = 0;
         std::size_t total = 0;
@@ -416,6 +418,7 @@ namespace lfs::diagnostics {
         void setCudaSlabReservedBytes(std::size_t bytes);
         void setExportableSplatBytes(std::size_t bytes);
         void setSharedScratchBytes(std::size_t bytes);
+        void setCudaStandaloneVmmBytes(std::size_t bytes);
         void captureCudaDeviceBaseline();
         void captureCudaWarmupDelta();
         void recordCudaPhaseBytes(std::string_view phase, std::size_t bytes);

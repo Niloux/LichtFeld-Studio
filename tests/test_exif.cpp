@@ -319,5 +319,29 @@ TEST(ExifExposureTest, MissingMetadataUsesOriginalPhotoFolder) {
     const auto meta = lfs::core::photo_exif_for_training_image(resized, root, relative);
     EXPECT_TRUE(meta.capture_time.has_value());
     EXPECT_TRUE(meta.complete_exposure);
+    EXPECT_EQ(meta.exposure_factor_mask, 0x7u);
     EXPECT_EQ(meta.exposure_ev, 2.0);
+}
+
+TEST(ExifExposureTest, RawTiffFilesAndFactorMaskAreParsed) {
+    for (const auto endian : {Endian::Little, Endian::Big}) {
+        const auto path = write_temp(
+            endian == Endian::Little ? "raw_le.tif" : "raw_be.tif",
+            build_tiff(endian, kDirectTags));
+        const auto batch = lfs::core::photo_exif_for_training_images({&path, 1}, {});
+        ASSERT_EQ(batch.size(), 1u);
+        ASSERT_TRUE(batch[0].exposure_ev.has_value());
+        EXPECT_DOUBLE_EQ(*batch[0].exposure_ev, 2.0);
+        EXPECT_TRUE(batch[0].complete_exposure);
+        EXPECT_EQ(batch[0].exposure_factor_mask, 0x7u);
+    }
+
+    // Partial factors (only ExposureTime + FNumber, no ISO): mask = 0x3, incomplete.
+    const std::vector<ExifTag> partial_tags{kDirectTags[0], kDirectTags[1]};
+    const auto partial_path = write_temp("partial.tif", build_tiff(Endian::Little, partial_tags));
+    const auto partial = lfs::core::photo_exif_for_training_images({&partial_path, 1}, {});
+    ASSERT_EQ(partial.size(), 1u);
+    ASSERT_TRUE(partial[0].exposure_ev.has_value());
+    EXPECT_FALSE(partial[0].complete_exposure);
+    EXPECT_EQ(partial[0].exposure_factor_mask, 0x3u);
 }

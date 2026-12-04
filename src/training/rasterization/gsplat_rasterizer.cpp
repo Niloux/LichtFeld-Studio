@@ -132,12 +132,21 @@ namespace lfs::training {
             core::Tensor depth_chw;
             core::Tensor median_depth_chw;
             core::Tensor median_ids_hw;
+            core::Tensor median_deltas_hw;
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
             core::Tensor tile_sub_masks;
             std::unordered_map<int, CachedShutterWindowPose> shutter_poses;
             std::vector<UnitRayCacheEntry> unit_rays_cache;
             uint64_t unit_rays_clock = 0;
+            uint32_t* h_nnz_pinned = nullptr;
+
+            ~GsplatThreadLocalCaches() {
+                if (h_nnz_pinned) {
+                    (void)cudaFreeHost(h_nnz_pinned);
+                    h_nnz_pinned = nullptr;
+                }
+            }
         };
 
         thread_local GsplatThreadLocalCaches gsplat_thread_caches;
@@ -164,7 +173,6 @@ namespace lfs::training {
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
         uint64_t frame_id = arena.begin_frame(core::getCurrentCUDAStream());
-        auto arena_allocator = arena.get_allocator(frame_id, "gsplat.forward");
         try {
 
             // Full image dimensions
@@ -497,6 +505,7 @@ namespace lfs::training {
             // Median depth needs the splat depth channel and the whole image.
             core::Tensor median_depth_tensor;
             core::Tensor median_ids_tensor;
+            core::Tensor median_deltas_tensor;
             float* median_depth =
                 (median_depth_in != nullptr && channels != 3 && tile_width == 0 && tile_height == 0)
                     ? median_depth_in
@@ -515,6 +524,7 @@ namespace lfs::training {
                 median_depth = cached_median.ptr<float>();
             }
             int32_t* median_ids_ptr = nullptr;
+            float* median_deltas_ptr = nullptr;
             if (median_depth != nullptr) {
                 auto& cached_ids = gsplat_thread_caches.median_ids_hw;
                 const core::TensorShape ids_shape = {static_cast<size_t>(H), static_cast<size_t>(W)};
@@ -526,6 +536,16 @@ namespace lfs::training {
                 }
                 median_ids_tensor = cached_ids;
                 median_ids_ptr = cached_ids.ptr<int32_t>();
+
+                auto& cached_deltas = gsplat_thread_caches.median_deltas_hw;
+                if (!cached_deltas.is_valid() || cached_deltas.shape() != ids_shape) {
+                    cached_deltas = core::Tensor::empty(ids_shape, core::Device::CUDA, core::DataType::Float32);
+                }
+                if (cached_deltas.stream() != fwd_stream) {
+                    cached_deltas.set_stream(fwd_stream);
+                }
+                median_deltas_tensor = cached_deltas;
+                median_deltas_ptr = cached_deltas.ptr<float>();
             }
 
             // Weighted pixels decide which sub-tiles get pairs; only whole-frame renders.
@@ -616,37 +636,97 @@ namespace lfs::training {
             auto align = [](size_t size, size_t alignment = 128) {
                 return (size + alignment - 1) & ~(alignment - 1);
             };
+            auto align256 = [](size_t size) {
+                return (size + 255u) & ~size_t{255};
+            };
 
-            // Buffer sizes in bytes
-            const size_t radii_size = align(C * N * 2 * sizeof(int32_t));
-            const size_t means2d_size = align(C * N * 2 * sizeof(float));
-            const size_t depths_size = align(C * N * sizeof(float));
+            auto phase_arena = std::make_shared<RasterizerPhaseArena>(
+                arena.get_allocator(frame_id, "gsplat.phase_arena"), fwd_stream,
+                std::getenv("LFS_GSPLAT_PHASE_POISON") != nullptr);
+            phase_arena->begin_phase(RasterizerPhaseArena::Phase::Forward, 0);
+            auto make_fwd_oom_error = [](const size_t bytes) {
+                return lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::CUDA,
+                    .user_message = "Ran out of GPU memory while rendering during training.",
+                    .detail = std::format("gsplat forward arena allocation failed ({} bytes)", bytes),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            auto phase_alloc_fwd = [&phase_arena, &make_fwd_oom_error](const size_t bytes) -> char* {
+                if (bytes == 0)
+                    return nullptr;
+                char* ptr = nullptr;
+                try {
+                    ptr = phase_arena->allocator(RasterizerPhaseArena::Phase::Forward)(bytes);
+                } catch (const std::runtime_error&) {
+                    throw make_fwd_oom_error(bytes);
+                }
+                if (!ptr)
+                    throw make_fwd_oom_error(bytes);
+                return ptr;
+            };
+
+            uint32_t nnz = 0;
+            uint32_t buf_n = N;
+            int32_t* vis_gids_ptr_out = nullptr;
+            if (C == 1 && N > 0) {
+                vis_gids_ptr_out = reinterpret_cast<int32_t*>(
+                    phase_alloc_fwd(static_cast<size_t>(N) * sizeof(int32_t)));
+                auto* vis_mask_ptr = reinterpret_cast<uint8_t*>(
+                    phase_alloc_fwd(static_cast<size_t>(N) * sizeof(uint8_t)));
+                auto* d_nnz_ptr = reinterpret_cast<uint32_t*>(
+                    phase_alloc_fwd(sizeof(uint32_t)));
+                const size_t cub_ws_bytes = gsplat_lfs::query_vis_select_workspace_bytes(N, fwd_stream);
+                void* cub_ws_ptr = phase_alloc_fwd(std::max<size_t>(cub_ws_bytes, size_t{1}));
+
+                gsplat_lfs::projection_ut_3dgs_cull_and_select(
+                    means_ptr, quats_ptr, scales_ptr, opacities_ptr,
+                    shutter_viewmats_ptr ? shutter_viewmats_ptr : viewmat_ptr,
+                    shutter_viewmats_ptr ? shutter_viewmats_ptr + 16 : nullptr,
+                    K_ptr, N, image_width, image_height,
+                    eps2d, near_plane, far_plane, radius_clip, calc_compensations,
+                    camera_model, ut_params, shutter_type,
+                    radial_ptr, tangential_ptr, thin_prism_ptr,
+                    vis_mask_ptr, vis_gids_ptr_out, d_nnz_ptr,
+                    cub_ws_ptr, cub_ws_bytes, fwd_stream);
+
+                if (!gsplat_thread_caches.h_nnz_pinned) {
+                    LFS_CUDA_CHECK(cudaMallocHost(&gsplat_thread_caches.h_nnz_pinned, sizeof(uint32_t)));
+                }
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemcpyAsync(gsplat_thread_caches.h_nnz_pinned, d_nnz_ptr, sizeof(uint32_t),
+                                    cudaMemcpyDeviceToHost, fwd_stream),
+                    "gsplat forward vis count D2H");
+                LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(fwd_stream), "gsplat forward vis count sync");
+                nnz = *gsplat_thread_caches.h_nnz_pinned;
+                LFS_ASSERT(nnz <= N);
+
+                buf_n = std::max<uint32_t>(nnz, 1u);
+                phase_arena->rewind(align256(static_cast<size_t>(buf_n) * sizeof(int32_t)));
+            }
+
+            // Buffer sizes in bytes (compacted to surviving per-view splats when C == 1)
+            const size_t radii_size = align(static_cast<size_t>(C) * buf_n * 2 * sizeof(int32_t));
+            const size_t means2d_size = align(static_cast<size_t>(C) * buf_n * 2 * sizeof(float));
+            const size_t depths_size = align(static_cast<size_t>(C) * buf_n * sizeof(float));
             const bool need_dirs = (sh_degree > 0 || sb_active);
-            const size_t dirs_size = need_dirs ? align(C * N * 3 * sizeof(float)) : 0;
-            const size_t conics_size = align(C * N * 3 * sizeof(float));
+            const size_t dirs_size = need_dirs ? align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float)) : 0;
+            const size_t conics_size = align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float));
             // The mip filter writes the compensations and, after them, the dilations.
-            const size_t compensations_size = calc_compensations ? align(2 * C * N * sizeof(float)) : 0;
-            const size_t tiles_per_gauss_size = align(C * N * sizeof(int32_t));
+            const size_t compensations_size = calc_compensations ? align(2 * static_cast<size_t>(C) * buf_n * sizeof(float)) : 0;
+            const size_t tiles_per_gauss_size = align(static_cast<size_t>(C) * buf_n * sizeof(int32_t));
             const size_t tile_offsets_size =
                 align((C * num_tiles_y * num_tiles_x + 1u) * sizeof(int32_t));
-            const size_t colors_size = align(C * N * channels * sizeof(float));
+            const size_t colors_size = align(static_cast<size_t>(C) * buf_n * channels * sizeof(float));
             const size_t last_ids_size = align(C * H * W * sizeof(int32_t));
 
             const size_t total_size = radii_size + means2d_size + depths_size + dirs_size +
                                       conics_size + compensations_size + tiles_per_gauss_size +
                                       tile_offsets_size + colors_size + last_ids_size;
 
-            // Allocate from arena
-            char* blob = arena_allocator(total_size);
-            if (blob == nullptr) {
-                throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::ResourceExhausted,
-                    .domain = lfs::ErrorDomain::CUDA,
-                    .user_message = "Ran out of GPU memory while rendering during training.",
-                    .detail = std::format("gsplat forward arena allocation failed ({} bytes)", total_size),
-                    .detection = LFS_SOURCE_SITE_CURRENT(),
-                }));
-            }
+            // Allocate compacted per-view buffers from phase_arena and retain prefix alongside vis_gids.
+            char* blob = phase_alloc_fwd(total_size);
 
             // Carve out buffers (aligned)
             char* ptr = blob;
@@ -664,7 +744,7 @@ namespace lfs::training {
             float* dilations_ptr_out = nullptr;
             if (calc_compensations) {
                 compensations_ptr_out = reinterpret_cast<float*>(ptr);
-                dilations_ptr_out = compensations_ptr_out + C * N;
+                dilations_ptr_out = compensations_ptr_out + static_cast<size_t>(C) * buf_n;
                 ptr += compensations_size;
             }
             auto* tiles_per_gauss_ptr = reinterpret_cast<int32_t*>(ptr);
@@ -674,6 +754,8 @@ namespace lfs::training {
             auto* colors_ptr_out = reinterpret_cast<float*>(ptr);
             ptr += colors_size;
             auto* last_ids_ptr_out = reinterpret_cast<int32_t*>(ptr);
+
+            phase_arena->retain_current();
 
             auto& cached_image_chw = gsplat_thread_caches.image_chw;
             auto& cached_alpha_chw = gsplat_thread_caches.alpha_chw;
@@ -714,6 +796,36 @@ namespace lfs::training {
                 .isect_ids = nullptr,
                 .flatten_ids = nullptr,
                 .n_isects = 0};
+
+            gsplat_lfs::IntersectArenaHooks arena_hooks{
+                .allocate = [phase_arena, make_fwd_oom_error](const size_t bytes) -> char* {
+                    if (bytes == 0)
+                        return nullptr;
+                    char* ptr = nullptr;
+                    try {
+                        ptr = phase_arena->allocator(RasterizerPhaseArena::Phase::Forward)(bytes);
+                    } catch (const std::runtime_error&) {
+                        throw make_fwd_oom_error(bytes);
+                    }
+                    if (!ptr)
+                        throw make_fwd_oom_error(bytes);
+                    return ptr;
+                },
+                .mark = [phase_arena]() { return phase_arena->mark(); },
+                .rewind = [phase_arena](const size_t m) { phase_arena->rewind(m); },
+                .retain_current = [phase_arena]() { phase_arena->retain_current(); },
+                .reserve = [phase_arena, make_fwd_oom_error](const size_t bytes) {
+                    bool ok = false;
+                    try {
+                        ok = phase_arena->ensure_capacity(bytes);
+                    } catch (const std::runtime_error&) {
+                        throw make_fwd_oom_error(bytes);
+                    }
+                    if (!ok)
+                        throw make_fwd_oom_error(bytes);
+                },
+                .retain_outputs = true,
+            };
 
             // Call raw pointer forward API
             gsplat_lfs::rasterize_from_world_with_sh_fwd(
@@ -758,9 +870,13 @@ namespace lfs::training {
                 cached_unit_rays_ptr,
                 median_ids_ptr,
                 sb_active ? sb_params.ptr<float>() : nullptr,
-                sb_lobes);
-            // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
-            // never transfer ownership or free on error paths.
+                sb_lobes,
+                median_deltas_ptr,
+                &arena_hooks,
+                vis_gids_ptr_out,
+                nnz);
+            // isect_ids / flatten_ids live in the frame's phase_arena prefix and
+            // are released when arena.end_frame(...) finishes the frame.
 
             RenderOutput render_output;
             render_output.alpha = cached_alpha_chw;
@@ -843,7 +959,7 @@ namespace lfs::training {
             ctx.compensations_ptr = compensations_ptr_out;
             ctx.dilations_ptr = dilations_ptr_out;
 
-            // Borrowed TLS VMM pointers (valid through backward; do not free)
+            // Phase-arena retained prefix pointers (valid through backward; released on end_frame)
             ctx.isect_ids_ptr = result.isect_ids;
             ctx.isect_keys32_ptr = result.isect_keys32;
             ctx.sub_tile_masks = result.sub_tile_masks;
@@ -885,6 +1001,8 @@ namespace lfs::training {
 
             // Save settings
             ctx.N = N;
+            ctx.nnz = nnz;
+            ctx.vis_gids_ptr = vis_gids_ptr_out;
             ctx.K_sh = K;
             ctx.channels = channels;
             ctx.sh_degree = sh_degree;
@@ -905,6 +1023,7 @@ namespace lfs::training {
             ctx.render_mode = render_mode;
             ctx.camera_model = camera_model;
             ctx.frame_id = frame_id;
+            ctx.phase_arena = std::move(phase_arena);
             ctx.stream = fwd_stream;
             ctx.render_tile_x_offset = tile_x_offset;
             ctx.render_tile_y_offset = tile_y_offset;
@@ -913,6 +1032,8 @@ namespace lfs::training {
             ctx.tile_sub_masks = tile_sub_masks;
             ctx.median_ids_ptr = median_ids_ptr;
             ctx.median_ids = std::move(median_ids_tensor);
+            ctx.median_deltas_ptr = median_deltas_ptr;
+            ctx.median_deltas = std::move(median_deltas_tensor);
 
             return std::pair{render_output, ctx};
         } catch (const lfs::Exception& exception) {
@@ -923,7 +1044,7 @@ namespace lfs::training {
             throw lfs::Exception(std::move(error).with_context(
                 "gsplat_rasterize_forward", LFS_SOURCE_SITE_CURRENT(), std::move(fields)));
         } catch (...) {
-            // Isect buffers belong to the TLS VMM cache; only unwind the arena.
+            // Only unwind the arena (which also owns retained isect buffers).
             // End on the same stream begin_frame used (same guard → same value),
             // not the streamless device-sync path, so the arena frame chain stays
             // intact for the next frame instead of falling back to a full sync.
@@ -933,11 +1054,17 @@ namespace lfs::training {
     }
 
     std::function<char*(size_t)> begin_gsplat_loss_phase(GsplatRasterizeContext& ctx) {
-        auto& arena = core::GlobalArenaManager::instance().get_arena();
-        ctx.phase_arena = std::make_shared<RasterizerPhaseArena>(
-            arena.get_allocator(ctx.frame_id, "gsplat.loss_backward"), ctx.stream);
+        if (!ctx.phase_arena) {
+            auto& arena = core::GlobalArenaManager::instance().get_arena();
+            ctx.phase_arena = std::make_shared<RasterizerPhaseArena>(
+                arena.get_allocator(ctx.frame_id, "gsplat.loss_backward"), ctx.stream);
+        }
         ctx.phase_arena->begin_phase(RasterizerPhaseArena::Phase::Loss, 0);
         return ctx.phase_arena->allocator(RasterizerPhaseArena::Phase::Loss);
+    }
+
+    size_t gsplat_loss_phase_available_bytes(const GsplatRasterizeContext& ctx) {
+        return ctx.phase_arena ? ctx.phase_arena->available_phase_bytes() : 0;
     }
 
     void gsplat_rasterize_backward(
@@ -1035,7 +1162,8 @@ namespace lfs::training {
             size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + v_means_size;
 
             // The trainer can reuse the loss phase's memory for the temporary RGB/geometry gradients.
-            const size_t color_grad_bytes = ctx.phase_arena ? static_cast<size_t>(N) * channels * sizeof(float) : 0;
+            const uint32_t bwd_color_n = ctx.vis_gids_ptr ? std::max<uint32_t>(ctx.nnz, 1u) : N;
+            const size_t color_grad_bytes = ctx.phase_arena ? static_cast<size_t>(bwd_color_n) * channels * sizeof(float) : 0;
             const size_t bwd_bytes = total_bwd_size + color_grad_bytes;
             char* bwd_blob = bwd_bytes > 0 ? arena_allocator(bwd_bytes) : nullptr;
             if (bwd_bytes > 0 && bwd_blob == nullptr) {
@@ -1197,9 +1325,17 @@ namespace lfs::training {
                 gsplat_color_variance.weight = color_variance.weight;
             }
 
-            // The SH backward adds straight into the optimizer's sh0 and swizzled shN gradients.
-            auto& sh0_grad = optimizer.get_grad(ParamType::Sh0);
-            sh0_grad.set_stream(stream);
+            // The SH/SB backward adds straight into the optimizer's gradients unless fused.
+            const bool fuse_sh0 = fuse_shN_iteration >= 0 &&
+                                  optimizer.can_fuse_gut_sh0(fuse_shN_iteration);
+            float* dst_sh0 = nullptr;
+            if (!fuse_sh0) {
+                auto& sh0_grad = optimizer.get_grad(ParamType::Sh0);
+                if (sh0_grad.is_valid() && sh0_grad.numel() > 0) {
+                    sh0_grad.set_stream(stream);
+                    dst_sh0 = sh0_grad.ptr<float>();
+                }
+            }
             const bool fuse_shN = fuse_shN_iteration >= 0 && ctx.sh_degree > 0 &&
                                   optimizer.can_fuse_gut_shN(fuse_shN_iteration);
             float* dst_shN = nullptr;
@@ -1210,9 +1346,13 @@ namespace lfs::training {
                     dst_shN = shN_grad.ptr<float>();
                 }
             }
+            const bool sb_eval_active = ctx.sb_active && ctx.sb_lobes > 0 &&
+                                        ctx.sb_params.is_valid() && ctx.sb_params.numel() > 0;
+            const bool fuse_sb = sb_eval_active && fuse_shN_iteration >= 0 &&
+                                 optimizer.can_fuse_gut_sb(fuse_shN_iteration);
             const float* sb_params_ptr = nullptr;
             float* dst_sb_params = nullptr;
-            if (ctx.sb_active && ctx.sb_lobes > 0 && ctx.sb_params.is_valid() && ctx.sb_params.numel() > 0) {
+            if (sb_eval_active && !fuse_sb) {
                 auto& sb_grad = optimizer.get_grad(ParamType::SbParams);
                 if (sb_grad.is_valid() && sb_grad.numel() > 0) {
                     sb_grad.set_stream(stream);
@@ -1220,19 +1360,41 @@ namespace lfs::training {
                     dst_sb_params = sb_grad.ptr<float>();
                 }
             }
-            std::function<void(const float*, const float*, uint32_t, cudaStream_t)> on_sh_colors_ready;
-            if (fuse_shN) {
-                on_sh_colors_ready = [&](const float* v_colors_ptr, const float* dirs_ptr,
-                                         const uint32_t color_stride, const cudaStream_t exec_stream) {
-                    (void)optimizer.step_gut_fused_shN(
-                        fuse_shN_iteration, v_colors_ptr, dirs_ptr,
-                        static_cast<int>(color_stride), exec_stream);
-                };
-            }
 
             if (blend_peak_out.is_valid()) {
                 blend_peak_out.sync_to_stream(stream);
                 blend_peak_out.set_stream(stream);
+            }
+            const float* const blend_peak_ptr =
+                blend_peak_out.is_valid() ? blend_peak_out.ptr<float>() : nullptr;
+            std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)> on_sh_colors_ready;
+            if (fuse_sh0 || fuse_sb || fuse_shN) {
+                on_sh_colors_ready = [&, fuse_sh0, fuse_sb, fuse_shN, blend_peak_ptr](
+                                         const float* v_colors_ptr, const float* dirs_ptr,
+                                         const uint32_t color_stride, const int32_t* gid_to_vis,
+                                         const cudaStream_t exec_stream) {
+                    if (fuse_sh0) {
+                        if (!optimizer.step_gut_fused_sh0(
+                                fuse_shN_iteration, v_colors_ptr,
+                                static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis)) {
+                            throw std::runtime_error("gsplat_rasterize_backward: fused sh0 step failed after can_fuse_gut_sh0 succeeded");
+                        }
+                    }
+                    if (fuse_sb) {
+                        if (!optimizer.step_gut_fused_sb(
+                                fuse_shN_iteration, v_colors_ptr, dirs_ptr, v_means_ptr,
+                                static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis)) {
+                            throw std::runtime_error("gsplat_rasterize_backward: fused sb step failed after can_fuse_gut_sb succeeded");
+                        }
+                    }
+                    if (fuse_shN) {
+                        if (!optimizer.step_gut_fused_shN(
+                                fuse_shN_iteration, v_colors_ptr, dirs_ptr,
+                                static_cast<int>(color_stride), exec_stream, gid_to_vis)) {
+                            throw std::runtime_error("gsplat_rasterize_backward: fused shN step failed after can_fuse_gut_shN succeeded");
+                        }
+                    }
+                };
             }
             gsplat_lfs::ExtraDepthBwd extra_depth{};
             if (channels == 4 || channels == 8) {
@@ -1245,6 +1407,7 @@ namespace lfs::training {
                     core::pin_operands({&grad_median_depth});
                     extra_depth.v_median_depth = grad_median_depth.ptr<float>();
                     extra_depth.median_ids = ctx.median_ids_ptr;
+                    extra_depth.median_deltas = ctx.median_deltas_ptr;
                 }
                 if (free_space_limit.is_valid() && free_space_limit.numel() > 0 &&
                     free_space_weight.is_valid() && free_space_weight.numel() > 0) {
@@ -1258,6 +1421,48 @@ namespace lfs::training {
                     extra_depth.free_space_limit = free_space_limit.ptr<float>();
                     extra_depth.free_space_weight = free_space_weight.ptr<float>();
                 }
+            }
+
+            std::optional<gsplat_lfs::IntersectArenaHooks> bwd_arena_hooks;
+            if (ctx.phase_arena && (!ctx.batches.empty() || (ctx.vis_gids_ptr != nullptr && static_cast<bool>(on_sh_colors_ready)))) {
+                auto make_bwd_oom_error = [](const size_t bytes) {
+                    return lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::ResourceExhausted,
+                        .domain = lfs::ErrorDomain::CUDA,
+                        .user_message = "Ran out of GPU memory during training backward.",
+                        .detail = std::format("gsplat backward arena allocation failed ({} bytes)", bytes),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                };
+                bwd_arena_hooks = gsplat_lfs::IntersectArenaHooks{
+                    .allocate = [phase_arena = ctx.phase_arena, make_bwd_oom_error](const size_t bytes) -> char* {
+                        if (bytes == 0)
+                            return nullptr;
+                        char* ptr = nullptr;
+                        try {
+                            ptr = phase_arena->allocator(RasterizerPhaseArena::Phase::Backward)(bytes);
+                        } catch (const std::runtime_error&) {
+                            throw make_bwd_oom_error(bytes);
+                        }
+                        if (!ptr)
+                            throw make_bwd_oom_error(bytes);
+                        return ptr;
+                    },
+                    .mark = [phase_arena = ctx.phase_arena]() { return phase_arena->mark(); },
+                    .rewind = [phase_arena = ctx.phase_arena](const size_t m) { phase_arena->rewind(m); },
+                    .retain_current = {},
+                    .reserve = [phase_arena = ctx.phase_arena, make_bwd_oom_error](const size_t bytes) {
+                        bool ok = false;
+                        try {
+                            ok = phase_arena->ensure_capacity(bytes);
+                        } catch (const std::runtime_error&) {
+                            throw make_bwd_oom_error(bytes);
+                        }
+                        if (!ok)
+                            throw make_bwd_oom_error(bytes);
+                    },
+                    .retain_outputs = false,
+                };
             }
 
             // Call backward with raw pointers
@@ -1311,7 +1516,7 @@ namespace lfs::training {
                 v_quats_ptr,
                 v_scales_ptr,
                 v_opacities_ptr,
-                sh0_grad.ptr<float>(),
+                dst_sh0,
                 dst_shN,
                 densification_rows.weight,
                 densification_rows.error,
@@ -1335,7 +1540,10 @@ namespace lfs::training {
                 extra_depth,
                 sb_params_ptr,
                 ctx.sb_active ? ctx.sb_lobes : 0u,
-                dst_sb_params);
+                dst_sb_params,
+                bwd_arena_hooks ? &*bwd_arena_hooks : nullptr,
+                ctx.vis_gids_ptr,
+                ctx.nnz);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
@@ -1359,8 +1567,11 @@ namespace lfs::training {
             if (optimizer.collect_projected_screen_share() &&
                 shares.is_valid() && shares.numel() == N && N > 0) {
                 shares.sync_to_stream(stream);
-                kernels::launch_accumulate_projected_screen_share(
-                    ctx.radii_ptr, ctx.means2d_ptr, shares.ptr<float>(), N, W, H, stream);
+                const uint32_t share_n = ctx.vis_gids_ptr ? ctx.nnz : N;
+                if (share_n > 0) {
+                    kernels::launch_accumulate_projected_screen_share(
+                        ctx.radii_ptr, ctx.means2d_ptr, shares.ptr<float>(), share_n, W, H, stream, ctx.vis_gids_ptr);
+                }
                 shares.set_stream(stream);
             }
 
@@ -1375,6 +1586,10 @@ namespace lfs::training {
 
     bool release_gsplat_rasterizer_thread_local_caches() noexcept {
         gsplat_thread_caches.staging.release();
+        if (gsplat_thread_caches.h_nnz_pinned) {
+            (void)cudaFreeHost(gsplat_thread_caches.h_nnz_pinned);
+            gsplat_thread_caches.h_nnz_pinned = nullptr;
+        }
         gsplat_thread_caches.K = {};
         gsplat_thread_caches.radial = {};
         gsplat_thread_caches.tangential = {};
@@ -1385,6 +1600,7 @@ namespace lfs::training {
         gsplat_thread_caches.depth_chw = {};
         gsplat_thread_caches.median_depth_chw = {};
         gsplat_thread_caches.median_ids_hw = {};
+        gsplat_thread_caches.median_deltas_hw = {};
         gsplat_thread_caches.camera_rays = {};
         gsplat_thread_caches.geometry_bg = {};
         gsplat_thread_caches.tile_sub_masks = {};

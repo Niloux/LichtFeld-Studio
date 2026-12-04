@@ -1180,6 +1180,7 @@ namespace lfs::training {
                 record(state->grad, false);
                 record(state->exp_avg, false);
                 record(state->joint_bounds, false);
+                record(state->lazy_step, true);
                 state_sizes_.emplace_back(state, state->size);
             }
         }

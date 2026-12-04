@@ -56,6 +56,7 @@ namespace lfs::rendering::exportpp {
         float exposure_factor = 1.0f;
         float env_rot_cos = 1.0f;
         float env_rot_sin = 0.0f;
+        int cubemap_res = 0;
     };
 
     // out u8 HWC RGB = mix(shaded_environment, rgb, alpha) with straight alpha;
@@ -65,7 +66,8 @@ namespace lfs::rendering::exportpp {
                                                cudaStream_t stream);
 
     // out u8 HWC RGB = mix(max(sh_skybox * exposure_factor, 0), rgb, alpha) with straight alpha.
-    cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* rgb_chw,
-                                          const float* alpha, unsigned char* dst, cudaStream_t stream);
+    cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* cubemap_residual,
+                                          const float* rgb_chw, const float* alpha, unsigned char* dst,
+                                          cudaStream_t stream);
 
 } // namespace lfs::rendering::exportpp

@@ -382,6 +382,7 @@ namespace lfs::training {
         bool use_alpha_as_mask = false; // Extract alpha channel from RGBA as mask
         bool fill_masked_rgb = false;
         bool mask_keep_high_band = false;
+        bool mask_keep_segment_band = false;
     };
 
     // A depth or normal prior travels at its own size only when that size is known, the camera is not
@@ -569,6 +570,7 @@ namespace lfs::training {
 
             request.fill_masked_rgb = aux_config_.fill_masked_rgb;
             request.mask_keep_high_band = aux_config_.mask_keep_high_band;
+            request.mask_keep_segment_band = aux_config_.mask_keep_segment_band;
             if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                 request.rgb_mask = cam->raw_mask_tensor();
                 request.rgb_mask_revision = cam->mask_revision();

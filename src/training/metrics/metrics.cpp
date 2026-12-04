@@ -1130,7 +1130,7 @@ namespace lfs::training {
 
             if (rendered->raw_image.is_valid())
                 rendered->raw_image = rendered->raw_image.clamp(0.0f, 1.0f);
-            auto unrounded_image = params.optimization.calibration_correction ? rendered->output.image
+            auto unrounded_image = params.optimization.calibration_correction ? rendered->output.image.clamp(0.0f, 1.0f)
                                                                               : lfs::core::Tensor{};
             rendered->output.image = image_for_metrics(rendered->output.image, inputs.bit_depth);
 

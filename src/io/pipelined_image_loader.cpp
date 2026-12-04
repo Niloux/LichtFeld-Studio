@@ -2675,7 +2675,8 @@ namespace lfs::io {
             if (request.fill_masked_rgb && (request.mask_path || request.rgb_mask || request.extract_alpha_as_mask)) {
                 const auto& policy = request.extract_alpha_as_mask ? request.alpha_mask_params : request.mask_params;
                 rgb_key += "_maskfill_" + std::to_string(std::bit_cast<uint32_t>(policy.threshold)) +
-                           (policy.invert ? "_inv" : "_normal") + (request.mask_keep_high_band ? "_high" : "_weighted");
+                           (policy.invert ? "_inv" : "_normal") +
+                           (request.mask_keep_high_band ? (request.mask_keep_segment_band ? "_seg_high" : "_high") : "_weighted");
                 if (request.extract_alpha_as_mask)
                     rgb_key += "_alpha";
                 else if (request.rgb_mask)
@@ -2728,6 +2729,7 @@ namespace lfs::io {
                     result.alpha_mask_params = request.alpha_mask_params;
                     result.fill_masked_rgb = request.fill_masked_rgb;
                     result.mask_keep_high_band = request.mask_keep_high_band;
+                    result.mask_keep_segment_band = request.mask_keep_segment_band;
                     result.needs_processing = true;
                     result.undistort = request.undistort;
 
@@ -2748,6 +2750,7 @@ namespace lfs::io {
             result.cache_key = rgb_key;
             result.fill_masked_rgb = request.fill_masked_rgb;
             result.mask_keep_high_band = request.mask_keep_high_band;
+            result.mask_keep_segment_band = request.mask_keep_segment_band;
             result.rgb_mask_path = request.mask_path && is_regular_file_no_throw(*request.mask_path)
                                        ? request.mask_path
                                        : std::nullopt;
@@ -3298,7 +3301,7 @@ namespace lfs::io {
 
                 if (item.alpha_as_mask) {
                     item.params.cuda_stream = sidecar_stream;
-                    const MaskedImageFill fill{.alpha = true, .invert = item.alpha_mask_params.invert, .threshold = item.alpha_mask_params.threshold, .keep_high_band = item.mask_keep_high_band};
+                    const MaskedImageFill fill{.alpha = true, .invert = item.alpha_mask_params.invert, .threshold = item.alpha_mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .keep_segment_band = item.mask_keep_segment_band};
                     const auto rgba = load_rgba_image_cpu_decoded(
                         item.path,
                         item.undistort ? 1 : item.params.resize_factor,
@@ -3777,7 +3780,7 @@ namespace lfs::io {
                         }
                         if (from_sidecar && tiff_sidecar && mask.dtype() == lfs::core::DataType::Float32)
                             mask = lfs::core::cuda::mask_values_to_byte_grid(mask);
-                        fill.emplace(MaskedImageFill{.mask = std::move(mask), .invert = item.mask_params.invert, .threshold = item.mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .resize_factor = item.params.resize_factor, .max_width = item.params.max_width});
+                        fill.emplace(MaskedImageFill{.mask = std::move(mask), .invert = item.mask_params.invert, .threshold = item.mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .keep_segment_band = item.mask_keep_segment_band, .resize_factor = item.params.resize_factor, .max_width = item.params.max_width});
                         item.params.masked_fill = &*fill;
                     }
                     lfs::core::Tensor decoded;

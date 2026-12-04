@@ -5220,7 +5220,7 @@ namespace lfs::vis {
                     trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                     if (const auto snap = trainer->skybox_snapshot();
                         snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
-                        if (lfs::core::upsert_skybox_background_node(scene, *snap) != lfs::core::NULL_NODE) {
+                        if (scene_manager_->upsertSkyboxBackgroundNode(*snap) != lfs::core::NULL_NODE) {
                             lfs::core::events::state::SceneChanged{
                                 .mutation_flags = static_cast<std::uint32_t>(
                                     lfs::core::Scene::MutationType::MODEL_CHANGED)}

@@ -697,3 +697,61 @@ TEST(VramMapCaches, EdgeWeightMapFloat16MatchesFloat32) {
         EXPECT_NEAR(f16_c.ptr<float>()[i], expected, tol) << "i=" << i;
     }
 }
+
+TEST(GutJointAdamBatch, FusedSh0JointAdamMatchesUnfusedAndAllocatesNoGrad) {
+    constexpr int n = 512;
+    constexpr int stride = 4;
+    constexpr float dc_reg = 0.05f;
+    constexpr float dc_max_rgb = 1.0f;
+
+    auto ref_splat = make_mixed_splat(n, 0);
+    auto fused_splat = make_mixed_splat(n, 0);
+
+    std::vector<float> vc_h(static_cast<size_t>(n) * stride, 0.0f);
+    std::vector<float> bp_h(static_cast<size_t>(n), 0.0f);
+    for (int i = 0; i < n; ++i) {
+        const bool visible = (i % 3 != 0);
+        bp_h[i] = visible ? 0.8f : 0.0f;
+        if (visible) {
+            vc_h[i * stride + 0] = 0.08f * std::sin(static_cast<float>(i) * 0.27f);
+            vc_h[i * stride + 1] = -0.06f * std::cos(static_cast<float>(i) * 0.13f);
+            vc_h[i * stride + 2] = 0.05f * std::sin(static_cast<float>(i) * 0.19f + 0.4f);
+            vc_h[i * stride + 3] = 0.99f; // extra channel should be ignored
+        }
+    }
+    const auto v_colors = Tensor::from_vector(vc_h, {static_cast<size_t>(n), stride}, Device::CUDA);
+    const auto blend_peak = Tensor::from_vector(bp_h, {static_cast<size_t>(n)}, Device::CUDA);
+
+    auto cfg = make_cfg(n);
+    cfg.param_lrs["sh0"] = 2e-3;
+    AdamOptimizer ref_opt(ref_splat, cfg);
+    AdamOptimizer fused_opt(fused_splat, cfg);
+
+    auto& ref_sh0_grad = ref_opt.get_grad(ParamType::Sh0);
+    ref_sh0_grad.zero_();
+    gsplat_lfs::spherical_harmonics_streamed_bwd(
+        0u, 0u, nullptr, v_colors.ptr<float>(), 1u, static_cast<uint32_t>(n),
+        static_cast<uint32_t>(stride), ref_sh0_grad.ptr<float>(), nullptr, nullptr);
+    ref_opt.set_gut_regularization(GutRegularizationConfig{
+        .blend_peak = blend_peak.ptr<float>(),
+        .dc_weight = dc_reg,
+        .dc_max_rgb = dc_max_rgb});
+    ref_opt.step(1, false);
+
+    fused_opt.set_gut_sh0_fusion(true, dc_reg, dc_max_rgb);
+    ASSERT_TRUE(fused_opt.step_gut_fused_sh0(1, v_colors.ptr<float>(), stride, blend_peak.ptr<float>(), nullptr));
+    fused_opt.step(1, false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto* fused_state = fused_opt.get_state(ParamType::Sh0);
+    ASSERT_NE(fused_state, nullptr);
+    EXPECT_FALSE(fused_state->grad.is_valid());
+    EXPECT_EQ(fused_opt.get_step_count(ParamType::Sh0), 1);
+
+    const auto ref_sh0_h = ref_splat.sh0().cpu().to_vector();
+    const auto fused_sh0_h = fused_splat.sh0().cpu().to_vector();
+    ASSERT_EQ(ref_sh0_h.size(), fused_sh0_h.size());
+    for (size_t i = 0; i < ref_sh0_h.size(); ++i) {
+        EXPECT_NEAR(fused_sh0_h[i], ref_sh0_h[i], 1e-5f) << "sh0 idx=" << i;
+    }
+}

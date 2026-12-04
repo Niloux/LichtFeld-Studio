@@ -272,6 +272,8 @@ namespace lfs::core {
             // of every export. A stopped run keeps them so it can resume.
             bool crop_to_cropbox = false;
             float lambda_dssim = 0.2f;
+            // 0 disables; masks pixels where both render and target max-channel >= threshold
+            float loss_saturation_threshold = 0.0f;
             // SteadySplats Eq. 7: weighted RGB squared distance to each pixel's expected render color.
             float color_variance_weight = 0.0f;
             size_t color_variance_warmup_iters = 0;
@@ -355,6 +357,9 @@ namespace lfs::core {
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
+            bool use_normal_bilateral_grid = false;
+            float normal_bilateral_grid_lr = 1e-2f;
+            float normal_bilateral_grid_tv_weight = 1.0f;
 
             // Mip filter (anti-aliasing)
             bool mip_filter = false;
@@ -363,6 +368,7 @@ namespace lfs::core {
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path
+            bool bg_match_luminance = false;                     // Bias random background toward each camera's mean luminance
 
             // Bilateral grid parameters
             bool use_bilateral_grid = false;

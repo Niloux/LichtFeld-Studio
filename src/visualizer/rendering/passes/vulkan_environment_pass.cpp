@@ -65,9 +65,15 @@ namespace lfs::vis {
 
         struct SkyboxShUbo {
             float coeffs[lfs::core::kSkyboxShMaxCoeffs][4];
-            std::int32_t meta[4]; // x = degree (0..3)
+            std::int32_t meta[4]; // x = degree (0..3), y = cubemap_res (0 = off)
         };
         static_assert(sizeof(SkyboxShUbo) == 272);
+
+        struct UploadedSkyboxMeta {
+            int degree = 0;
+            int cubemap_res = 0;
+            std::array<float, 3 * lfs::core::kSkyboxShMaxCoeffs> coeffs{};
+        };
 
         // Pack a float into a 16-bit half-float (IEEE 754 binary16). Avoids dragging in
         // an extra header dep.
@@ -110,7 +116,7 @@ namespace lfs::vis {
             VmaAllocation skybox_ubo_alloc = VK_NULL_HANDLE;
             bool skybox_ready = false;
             bool skybox_uploaded = false;
-            lfs::core::SkyboxSHSnapshot uploaded_skybox{};
+            UploadedSkyboxMeta uploaded_skybox{};
         };
         std::vector<FrameDescriptor> frame_descriptors;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -128,6 +134,8 @@ namespace lfs::vis {
         std::filesystem::path loaded_path;
         bool load_failed_for_path = false;
         bool loaded_from_skybox = false;
+        std::uint64_t uploaded_cubemap_revision = 0;
+        int uploaded_cubemap_res = 0;
 
         ~Impl() { destroy(); }
 
@@ -238,6 +246,8 @@ namespace lfs::vis {
             }
             image_vram_label.clear();
             loaded_path.clear();
+            uploaded_cubemap_revision = 0;
+            uploaded_cubemap_res = 0;
             for (auto& descriptor : frame_descriptors) {
                 if (descriptor.bound_view != dummy_image_view) {
                     descriptor.bound_view = VK_NULL_HANDLE;
@@ -517,12 +527,14 @@ namespace lfs::vis {
             descriptor.bound_view = target_view;
         }
 
-        bool uploadSkyboxShUbo(FrameDescriptor& descriptor, const lfs::core::SkyboxSHSnapshot& snap) const {
+        bool uploadSkyboxShUbo(FrameDescriptor& descriptor, const lfs::core::SkyboxSHSnapshot& snap,
+                               const int effective_cubemap_res) const {
             if (descriptor.skybox_ubo == VK_NULL_HANDLE || descriptor.skybox_ubo_alloc == VK_NULL_HANDLE) {
                 return false;
             }
             if (descriptor.skybox_uploaded &&
                 descriptor.uploaded_skybox.degree == snap.degree &&
+                descriptor.uploaded_skybox.cubemap_res == effective_cubemap_res &&
                 descriptor.uploaded_skybox.coeffs == snap.coeffs) {
                 return true;
             }
@@ -536,6 +548,7 @@ namespace lfs::vis {
                 ubo.coeffs[k][3] = 0.0f;
             }
             ubo.meta[0] = deg;
+            ubo.meta[1] = effective_cubemap_res;
             void* mapped = nullptr;
             const VkResult mr = vmaMapMemory(allocator, descriptor.skybox_ubo_alloc, &mapped);
             if (mr != VK_SUCCESS) {
@@ -547,8 +560,48 @@ namespace lfs::vis {
             if (fr != VK_SUCCESS) {
                 return reportVkFailure("vmaFlushAllocation(skybox_ubo)", fr, "Skybox SH uniform flush failed");
             }
-            descriptor.uploaded_skybox = snap;
+            descriptor.uploaded_skybox.degree = snap.degree;
+            descriptor.uploaded_skybox.cubemap_res = effective_cubemap_res;
+            descriptor.uploaded_skybox.coeffs = snap.coeffs;
             descriptor.skybox_uploaded = true;
+            return true;
+        }
+
+        bool uploadSkyboxCubemap(const lfs::core::SkyboxSHSnapshot& snap) {
+            const int res = snap.cubemap_res;
+            if (res <= 0)
+                return false;
+            const std::size_t expected =
+                std::size_t{6} * static_cast<std::size_t>(res) * static_cast<std::size_t>(res) * std::size_t{3};
+            if (snap.cubemap_residual.size() != expected)
+                return false;
+            if (loaded_from_skybox && image != VK_NULL_HANDLE &&
+                uploaded_cubemap_res == res && uploaded_cubemap_revision == snap.revision) {
+                return true;
+            }
+            if (!retireAndDestroyImage("updating skybox cubemap")) {
+                return false;
+            }
+            const std::size_t r = static_cast<std::size_t>(res);
+            const std::size_t strip_w = std::size_t{6} * r;
+            std::vector<std::uint16_t> rgba(strip_w * r * 4);
+            for (std::size_t face = 0; face < 6; ++face) {
+                for (std::size_t y = 0; y < r; ++y) {
+                    for (std::size_t x = 0; x < r; ++x) {
+                        const std::size_t src = ((face * r + y) * r + x) * 3;
+                        const std::size_t dst = (y * strip_w + face * r + x) * 4;
+                        rgba[dst + 0] = floatToHalf(snap.cubemap_residual[src + 0]);
+                        rgba[dst + 1] = floatToHalf(snap.cubemap_residual[src + 1]);
+                        rgba[dst + 2] = floatToHalf(snap.cubemap_residual[src + 2]);
+                        rgba[dst + 3] = floatToHalf(0.0f);
+                    }
+                }
+            }
+            if (!uploadRgba16fImage(rgba.data(), static_cast<int>(strip_w), res, "skybox_cubemap")) {
+                return false;
+            }
+            uploaded_cubemap_revision = snap.revision;
+            uploaded_cubemap_res = res;
             return true;
         }
 
@@ -1090,11 +1143,20 @@ namespace lfs::vis {
                 return;
             }
             if (params.skybox_sh) {
-                if (!loaded_from_skybox && image != VK_NULL_HANDLE) {
+                const auto& snap = *params.skybox_sh;
+                const bool wants_cubemap =
+                    snap.cubemap_res > 0 &&
+                    snap.cubemap_residual.size() ==
+                        std::size_t{6} * static_cast<std::size_t>(snap.cubemap_res) *
+                            static_cast<std::size_t>(snap.cubemap_res) * std::size_t{3};
+                bool cubemap_ok = false;
+                if (wants_cubemap) {
+                    cubemap_ok = uploadSkyboxCubemap(snap);
+                } else if (image != VK_NULL_HANDLE) {
                     retireAndDestroyImage("switching to analytic skybox SH");
                 }
-                rebindImageView(descriptor, dummy_image_view);
-                descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
+                rebindImageView(descriptor, cubemap_ok && image_view != VK_NULL_HANDLE ? image_view : dummy_image_view);
+                descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, snap, cubemap_ok ? snap.cubemap_res : 0);
                 loaded_path.clear();
                 load_failed_for_path = false;
                 loaded_from_skybox = descriptor.skybox_ready;

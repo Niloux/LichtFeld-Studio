@@ -74,6 +74,43 @@ namespace lfs::training {
             return capacity_ > cursor_ ? capacity_ - cursor_ : 0;
         }
 
+        [[nodiscard]] size_t mark() const noexcept {
+            return cursor_;
+        }
+
+        void rewind(size_t saved_mark) noexcept {
+            LFS_ASSERT_MSG(saved_mark >= retained_bytes_ && saved_mark <= cursor_,
+                           "rasterizer phase rewind mark out of range");
+            cursor_ = saved_mark;
+        }
+
+        void retain_current() noexcept {
+            LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
+                                 "rasterizer retain_current requires the forward phase");
+            retained_bytes_ = cursor_;
+        }
+
+        bool ensure_capacity(size_t extra_bytes) {
+            if (extra_bytes == 0)
+                return true;
+            if (cursor_ > std::numeric_limits<size_t>::max() - extra_bytes)
+                throw std::overflow_error("rasterizer phase allocation size overflow");
+            const size_t required_capacity = align_size(cursor_ + extra_bytes);
+            if (required_capacity <= capacity_)
+                return true;
+            const size_t extension_bytes = required_capacity - capacity_;
+            char* extension = backing_(extension_bytes);
+            if (!extension)
+                return false;
+            if (base_ == nullptr) {
+                base_ = extension;
+            } else if (extension != base_ + capacity_) {
+                throw std::runtime_error("OUT_OF_MEMORY: rasterizer phase allocation extension was not contiguous");
+            }
+            capacity_ = required_capacity;
+            return true;
+        }
+
         char* retain_prefix(const void* source, size_t size) {
             LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
                                  "rasterizer retained prefix requires the forward phase");

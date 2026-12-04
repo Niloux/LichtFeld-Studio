@@ -16,6 +16,19 @@ namespace lfs::training::kernels {
         float dc_max_rgb = 1.0f;
     };
 
+    struct GutSkyNullspaceRegularization {
+        const float* means = nullptr;         // [N, 3]
+        const float* sh0 = nullptr;           // [N, sh0_stride], first 3 floats are DC SH coeffs
+        int sh0_stride = 3;
+        const float* cam_position = nullptr;  // [3] device pointer
+        const float* sky_sh_coeffs = nullptr; // [K, 3] device pointer
+        int sky_sh_degree = 3;
+        float sky_up_x = 0.0f;
+        float sky_up_y = -1.0f;
+        float sky_up_z = 0.0f;
+        float weight = 0.0f;
+    };
+
     // The per-splat regularizers that FastGS folds into its fused Adam, for the GUT path, whose backward leaves
     // plain optimizer gradients: the spike-shape (effective rank) penalty on the log scales and the base-colour
     // range penalty on sh0. Same terms, normalization and loss reporting as the fused kernel; the colour gate is
@@ -38,12 +51,13 @@ namespace lfs::training::kernels {
     // Only projected rows have initialized mip compensation. Preserve values from other tiles.
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
-        size_t n, cudaStream_t stream);
+        size_t n, cudaStream_t stream, const int32_t* vis_gids = nullptr);
 
     // One update per camera after all tiles have contributed to the MRNF coverage row.
     void launch_gut_visible_opacity_regularization(
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
-        float* opacity_grad, size_t n, float weight, float inverse_image_area, cudaStream_t stream);
+        float* opacity_grad, size_t n, float weight, float inverse_image_area, cudaStream_t stream,
+        const GutSkyNullspaceRegularization& sky_nullspace = {});
 
     // Post-step Spherical Beta constraint kernel: applies visible-only decoupled color decay
     // (p_rgb -= color_decay * d_softplus(p_rgb)), floors raw RGB at -0.75 to prevent permanent

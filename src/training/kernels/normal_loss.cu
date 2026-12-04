@@ -30,6 +30,7 @@ namespace lfs::training::kernels {
             float3 target_hat;
             float3 render_hat;
             float render_norm;
+            float target_norm;
         };
 
         template <bool Weighted>
@@ -83,6 +84,7 @@ namespace lfs::training::kernels {
                     s.render_hat.z * s.target_hat.z;
             s.alpha = effective_alpha;
             s.render_norm = n_norm;
+            s.target_norm = t_norm;
             s.active = true;
             return s;
         }
@@ -179,6 +181,7 @@ namespace lfs::training::kernels {
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
             float* __restrict__ grad_normal,
+            float* __restrict__ grad_target_normal,
             const float* __restrict__ finals,
             double* __restrict__ block_partials,
             const size_t num_pixels,
@@ -196,6 +199,11 @@ namespace lfs::training::kernels {
                     grad_normal[idx] = 0.0f;
                     grad_normal[num_pixels + idx] = 0.0f;
                     grad_normal[2 * num_pixels + idx] = 0.0f;
+                    if (grad_target_normal) {
+                        grad_target_normal[idx] = 0.0f;
+                        grad_target_normal[num_pixels + idx] = 0.0f;
+                        grad_target_normal[2 * num_pixels + idx] = 0.0f;
+                    }
                     continue;
                 }
 
@@ -206,6 +214,12 @@ namespace lfs::training::kernels {
                 grad_normal[idx] = scale * (s.target_hat.x - s.cos * s.render_hat.x);
                 grad_normal[num_pixels + idx] = scale * (s.target_hat.y - s.cos * s.render_hat.y);
                 grad_normal[2 * num_pixels + idx] = scale * (s.target_hat.z - s.cos * s.render_hat.z);
+                if (grad_target_normal) {
+                    const float t_scale = -inv_norm * s.alpha / s.target_norm;
+                    grad_target_normal[idx] = t_scale * (s.render_hat.x - s.cos * s.target_hat.x);
+                    grad_target_normal[num_pixels + idx] = t_scale * (s.render_hat.y - s.cos * s.target_hat.y);
+                    grad_target_normal[2 * num_pixels + idx] = t_scale * (s.render_hat.z - s.cos * s.target_hat.z);
+                }
             }
             reduce_and_store(sums, block_partials, num_blocks);
         }
@@ -244,6 +258,7 @@ namespace lfs::training::kernels {
             const int height,
             const float weight,
             const float* pixel_weight,
+            float* grad_target_normal,
             const cudaStream_t stream) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const int num_blocks = static_cast<int>(normal_loss_block_count(num_pixels));
@@ -271,6 +286,7 @@ namespace lfs::training::kernels {
                 target_normal,
                 pixel_weight,
                 grad_normal,
+                grad_target_normal,
                 finals,
                 block_partials,
                 num_pixels,
@@ -296,7 +312,8 @@ namespace lfs::training::kernels {
         const int height,
         const float weight,
         cudaStream_t stream,
-        const float* pixel_weight) {
+        const float* pixel_weight,
+        float* grad_target_normal) {
         stream = resolve_stream(stream);
         if (pixel_weight) {
             launch_normal_loss_impl<true>(
@@ -310,6 +327,7 @@ namespace lfs::training::kernels {
                 height,
                 weight,
                 pixel_weight,
+                grad_target_normal,
                 stream);
         } else {
             launch_normal_loss_impl<false>(
@@ -323,6 +341,7 @@ namespace lfs::training::kernels {
                 height,
                 weight,
                 nullptr,
+                grad_target_normal,
                 stream);
         }
     }

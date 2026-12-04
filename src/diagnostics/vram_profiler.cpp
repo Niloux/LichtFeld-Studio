@@ -417,6 +417,7 @@ namespace lfs::diagnostics {
         std::size_t vulkan_vma_block_bytes = 0;
         std::size_t exportable_splat_bytes = 0;
         std::size_t shared_scratch_bytes = 0;
+        std::size_t cuda_standalone_vmm_bytes = 0;
         std::size_t cuda_slab_reserved_bytes = 0;
         // Pushed lock-free from the tensor pool's hot path; read into the snapshot
         // under the mutex. A lossy gauge, so no sequence bump on update.
@@ -1119,6 +1120,13 @@ namespace lfs::diagnostics {
         std::lock_guard lock(impl_->mutex);
         impl_->shared_scratch_bytes = bytes;
         impl_->process.shared_scratch_bytes = bytes;
+        impl_->sequence.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void VramProfiler::setCudaStandaloneVmmBytes(const std::size_t bytes) {
+        std::lock_guard lock(impl_->mutex);
+        impl_->cuda_standalone_vmm_bytes = bytes;
+        impl_->process.cuda_standalone_vmm_bytes = bytes;
         impl_->sequence.fetch_add(1, std::memory_order_relaxed);
     }
 

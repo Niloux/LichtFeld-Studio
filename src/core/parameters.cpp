@@ -1119,6 +1119,8 @@ namespace lfs::core {
                 std::pair{"ppisp_lr", ppisp_lr},
                 std::pair{"ppisp_reg_weight", ppisp_reg_weight},
                 std::pair{"ppisp_controller_lr", ppisp_controller_lr},
+                std::pair{"normal_bilateral_grid_lr", normal_bilateral_grid_lr},
+                std::pair{"normal_bilateral_grid_tv_weight", normal_bilateral_grid_tv_weight},
                 std::pair{"means_noise_weight", means_noise_weight},
                 std::pair{"screen_share_penalty", screen_share_penalty},
             };
@@ -1132,6 +1134,7 @@ namespace lfs::core {
 
             const std::array probability_fields{
                 std::pair{"lambda_dssim", lambda_dssim},
+                std::pair{"loss_saturation_threshold", loss_saturation_threshold},
                 std::pair{"min_opacity", min_opacity},
                 std::pair{"cropbox_lr_scale", cropbox_lr_scale},
                 std::pair{"cropbox_loss_weight", cropbox_loss_weight},

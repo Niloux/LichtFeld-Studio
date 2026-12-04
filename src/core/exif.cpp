@@ -327,7 +327,8 @@ namespace lfs::core {
             return true;
         }
 
-        [[nodiscard]] std::optional<double> ev_from_tags(const ExposureTags& tags, bool& complete) {
+        [[nodiscard]] std::optional<double> ev_from_tags(const ExposureTags& tags, bool& complete,
+                                                         std::uint8_t& factor_mask) {
             std::optional<double> t;
             if (usable_positive(tags.exposure_time.value_or(0.0))) {
                 t = tags.exposure_time;
@@ -356,7 +357,8 @@ namespace lfs::core {
                 }
             }
 
-            complete = t && n && iso;
+            factor_mask = static_cast<std::uint8_t>((t ? 1u : 0u) | (n ? 2u : 0u) | (iso ? 4u : 0u));
+            complete = (factor_mask == 0x7u);
             if (!t && !n && !iso) {
                 return std::nullopt;
             }
@@ -398,7 +400,7 @@ namespace lfs::core {
                 }
             }
             PhotoExif result;
-            result.exposure_ev = ev_from_tags(tags, result.complete_exposure);
+            result.exposure_ev = ev_from_tags(tags, result.complete_exposure, result.exposure_factor_mask);
             result.capture_time = capture_timestamp(tags.date_original, tags.subsec_original);
             return result;
         }
@@ -459,7 +461,13 @@ namespace lfs::core {
                 return {};
             }
             buffer.resize(nread);
-            return parse_jpeg(buffer);
+            if (buffer[0] == 0xFF && buffer[1] == 0xD8) {
+                return parse_jpeg(buffer);
+            }
+            if ((buffer[0] == 'I' && buffer[1] == 'I') || (buffer[0] == 'M' && buffer[1] == 'M')) {
+                return parse_tiff(buffer);
+            }
+            return {};
         }
 
     } // namespace
@@ -486,8 +494,25 @@ namespace lfs::core {
         if (fallback.complete_exposure || !result.exposure_ev) {
             result.exposure_ev = fallback.exposure_ev;
             result.complete_exposure = fallback.complete_exposure;
+            result.exposure_factor_mask = fallback.exposure_factor_mask;
         }
         return result;
+    }
+
+    std::vector<PhotoExif> photo_exif_for_training_images(
+        const std::span<const std::filesystem::path> image_paths,
+        const std::filesystem::path& dataset_root,
+        const std::span<const std::filesystem::path> relative_image_names) {
+        std::vector<PhotoExif> exifs(image_paths.size());
+        const bool have_rel = relative_image_names.size() == image_paths.size();
+        const auto count = static_cast<std::ptrdiff_t>(image_paths.size());
+#pragma omp parallel for schedule(dynamic, 16)
+        for (std::ptrdiff_t i = 0; i < count; ++i) {
+            const auto idx = static_cast<size_t>(i);
+            const auto rel = have_rel ? relative_image_names[idx] : image_paths[idx].filename();
+            exifs[idx] = photo_exif_for_training_image(image_paths[idx], dataset_root, rel);
+        }
+        return exifs;
     }
 
     std::optional<double> exif_exposure_ev_for_training_image(const std::filesystem::path& image_path,

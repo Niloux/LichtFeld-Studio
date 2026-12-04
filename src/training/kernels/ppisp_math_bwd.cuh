@@ -395,22 +395,30 @@ __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& r
     float3 rgi_in = make_float3(rgb.x, rgb.y, intensity);
     float3 rgi_out = H * rgi_in;
 
-    const float z_safe = fmaxf(rgi_out.z, 0.0f);
-    float norm_factor = __fdividef(intensity, z_safe + 1.0e-5f);
+    const float z_floor = 1.0e-4f * fabsf(intensity) + 1.0e-8f;
+    const float z_safe = fmaxf(rgi_out.z, z_floor);
+    const float norm_factor = __fdividef(intensity, z_safe);
 
-    float3 grad_rgi_out_norm;
-    grad_rgi_out_norm.x = grad_rgb_out.x - grad_rgb_out.z;
-    grad_rgi_out_norm.y = grad_rgb_out.y - grad_rgb_out.z;
-    grad_rgi_out_norm.z = grad_rgb_out.z;
+    // Forward outputs (out_r, out_g, intensity - out_r - out_g), so:
+    //   dL/d(out_r) = grad_rgb_out.x - grad_rgb_out.z,
+    //   dL/d(out_g) = grad_rgb_out.y - grad_rgb_out.z,
+    //   direct dL/d(intensity) from out_b = grad_rgb_out.z.
+    const float gx = grad_rgb_out.x - grad_rgb_out.z;
+    const float gy = grad_rgb_out.y - grad_rgb_out.z;
 
-    float3 grad_rgi_out = grad_rgi_out_norm * norm_factor;
-    float grad_norm_factor = ppisp_dot(grad_rgi_out_norm, rgi_out);
-    // d(norm_factor)/d(rgi_out.z) is zero on the clamped (z <= 0) side.
-    float grad_rgi_out_z_norm = 0.0f;
-    if (rgi_out.z > 0.0f) {
-        grad_rgi_out_z_norm = -grad_norm_factor * norm_factor / (rgi_out.z + 1.0e-5f);
+    float3 grad_rgi_out;
+    grad_rgi_out.x = gx * norm_factor;
+    grad_rgi_out.y = gy * norm_factor;
+    const float grad_norm_factor = gx * rgi_out.x + gy * rgi_out.y;
+
+    float grad_intensity = grad_rgb_out.z;
+    if (rgi_out.z > z_floor) {
+        grad_rgi_out.z = -grad_norm_factor * norm_factor / z_safe;
+        grad_intensity += __fdividef(grad_norm_factor, z_safe);
+    } else {
+        grad_rgi_out.z = 0.0f;
+        grad_intensity += grad_norm_factor * __fdividef(1.0e-8f, z_safe * z_safe);
     }
-    grad_rgi_out.z = grad_rgi_out.z + grad_rgi_out_z_norm;
 
     float3x3 grad_H;
     float3 grad_rgi_in;
@@ -419,9 +427,6 @@ __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& r
     grad_rgb_in.x = grad_rgi_in.x + grad_rgi_in.z;
     grad_rgb_in.y = grad_rgi_in.y + grad_rgi_in.z;
     grad_rgb_in.z = grad_rgi_in.z;
-
-    // Differentiate the numerator directly, including at very low intensity.
-    const float grad_intensity = __fdividef(grad_norm_factor, z_safe + 1.0e-5f);
 
     grad_rgb_in.x = grad_rgb_in.x + grad_intensity;
     grad_rgb_in.y = grad_rgb_in.y + grad_intensity;

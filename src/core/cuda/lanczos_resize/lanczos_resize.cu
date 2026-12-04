@@ -716,16 +716,11 @@ namespace lfs::core {
     template <int Channels>
     Tensor fit_prior(const Tensor& input, int request_h, int request_w, const int render_h, const int render_w,
                      cudaStream_t stream) {
-        if (request_h <= 0 || request_w <= 0) {
-            request_h = render_h;
-            request_w = render_w;
+        if (request_h <= 0 || request_w <= 0 || (request_h == render_h && request_w == render_w)) {
+            return resize_prior<Channels>(input, render_h, render_w, stream, false);
         }
         Tensor fitted = resize_prior<Channels>(input, request_h, request_w, stream, false);
-        if (request_h != render_h || request_w != render_w) {
-            fitted = Channels == 1 ? lanczos_resize_grayscale(fitted, render_h, render_w, 2, stream)
-                                   : lanczos_resize_float_chw(fitted, render_h, render_w, 2, stream);
-        }
-        return fitted;
+        return resize_prior<Channels>(fitted, render_h, render_w, stream, false);
     }
 
     Tensor fit_depth_prior(const Tensor& input, const int request_h, const int request_w, const int render_h,

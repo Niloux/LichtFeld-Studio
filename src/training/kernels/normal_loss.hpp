@@ -53,6 +53,7 @@ namespace lfs::training::kernels {
         int height,
         float weight,
         cudaStream_t stream = nullptr,
-        const float* pixel_weight = nullptr);
+        const float* pixel_weight = nullptr,
+        float* grad_target_normal = nullptr);
 
 } // namespace lfs::training::kernels

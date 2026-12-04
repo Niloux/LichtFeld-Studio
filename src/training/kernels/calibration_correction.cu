@@ -144,6 +144,79 @@ namespace lfs::training {
             const float value = cubic(lines[0], lines[1], lines[2], lines[3], s.v);
             return fminf(fmaxf(value, low), high);
         }
+        __device__ __forceinline__ bool mask_at_valid(const Maps& maps, int i) {
+            if (!maps.mask)
+                return true;
+            return maps.mask_float ? static_cast<const float*>(maps.mask)[i] > 0.f
+                                   : static_cast<const uint8_t*>(maps.mask)[i] > 0;
+        }
+        template <class Read, class Valid>
+        __device__ __forceinline__ float sample_cubic_masked(Source s, Tile t, Read read, Valid is_valid, float fallback) {
+            if (s.u == 0 && s.v == 0) {
+                const int idx = s.y * t.width + s.x;
+                return is_valid(idx) ? read(idx) : fallback;
+            }
+            const int x0 = column(t, s.x - 1);
+            const int x1 = column(t, s.x);
+            const int x2 = column(t, s.x + 1);
+            const int x3 = column(t, s.x + 2);
+            float lines[4];
+            float low = 0.0f;
+            float high = 0.0f;
+            float bilin_sum = 0.0f;
+            float bilin_w = 0.0f;
+            float valid_sum = 0.0f;
+            int valid_count = 0;
+            bool all_valid = true;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int row = line(t, s.y + j - 1) * t.width;
+                const int xs[4] = {x0, x1, x2, x3};
+                float taps[4];
+                bool valids[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int idx = row + xs[k];
+                    valids[k] = is_valid(idx);
+                    taps[k] = valids[k] ? read(idx) : 0.0f;
+                    all_valid &= valids[k];
+                    if (valids[k]) {
+                        valid_sum += taps[k];
+                        ++valid_count;
+                    }
+                }
+                if (j == 1 || j == 2) {
+                    const float wy = (j == 1) ? (1.0f - s.v) : s.v;
+                    if (valids[1]) {
+                        const float w = (1.0f - s.u) * wy;
+                        bilin_sum += w * taps[1];
+                        bilin_w += w;
+                    }
+                    if (valids[2]) {
+                        const float w = s.u * wy;
+                        bilin_sum += w * taps[2];
+                        bilin_w += w;
+                    }
+                }
+                if (j == 1) {
+                    low = fminf(taps[1], taps[2]);
+                    high = fmaxf(taps[1], taps[2]);
+                } else if (j == 2) {
+                    low = fminf(low, fminf(taps[1], taps[2]));
+                    high = fmaxf(high, fmaxf(taps[1], taps[2]));
+                }
+                lines[j] = cubic(taps[0], taps[1], taps[2], taps[3], s.u);
+            }
+            if (all_valid) {
+                const float value = cubic(lines[0], lines[1], lines[2], lines[3], s.v);
+                return fminf(fmaxf(value, low), high);
+            }
+            if (bilin_w > 0.0f)
+                return bilin_sum / bilin_w;
+            if (valid_count > 0)
+                return valid_sum / static_cast<float>(valid_count);
+            return fallback;
+        }
         template <class Pixel>
         __global__ __launch_bounds__(256, 3) void sample(Tile t, const Pixel* src, const float* render, const float2* row, float* output, Maps maps) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
@@ -156,32 +229,48 @@ namespace lfs::training {
             constexpr float scale = sizeof(Pixel) == 1 ? 1.f / 255.f : 1.f;
             for (int c = 0; c < 3; ++c) {
                 const Pixel* plane = src + c * pixels;
+                const float render_val = render[c * n + a];
                 // Each tap is composited over the destination's background; the tap weights sum to one, so the
                 // background enters once and unshifted.
-                const auto over = [&](float background) {
-                    return sample_cubic(s, t, [&](int i) {
-                        const float alpha = fminf(fmaxf(maps.alpha[i], 0.f), 1.f);
-                        return float(plane[i]) * scale * alpha + background * (1 - alpha);
-                    });
+                const auto read_over = [&](float background, int i) {
+                    const float alpha = fminf(fmaxf(maps.alpha[i], 0.f), 1.f);
+                    return float(plane[i]) * scale * alpha + background * (1 - alpha);
                 };
-                float value = render[c * n + a];
+                const auto over = [&](float background) {
+                    const auto tap = [&](int i) { return read_over(background, i); };
+                    if (maps.mask)
+                        return sample_cubic_masked(s, t, tap, [&](int i) { return mask_at_valid(maps, i); }, render_val);
+                    return sample_cubic(s, t, tap);
+                };
+                float value = render_val;
                 if (valid && maps.alpha) {
                     value = over(maps.background_image ? maps.background[c * pixels + dest] : maps.background[c]);
                 } else if (valid) {
-                    value = sample_cubic(s, t, [&](int i) { return float(plane[i]); });
-                    if constexpr (sizeof(Pixel) == 1)
-                        value *= 1.f / 255.f;
+                    const auto tap = [&](int i) {
+                        if constexpr (sizeof(Pixel) == 1)
+                            return float(plane[i]) * (1.f / 255.f);
+                        else
+                            return float(plane[i]);
+                    };
+                    if (maps.mask)
+                        value = sample_cubic_masked(s, t, tap, [&](int i) { return mask_at_valid(maps, i); }, render_val);
+                    else
+                        value = sample_cubic(s, t, tap);
                 }
                 if (maps.stable)
                     maps.stable[c * pixels + dest] = valid ? over(maps.stable_background[c]) : value;
                 output[c * n + a] = value;
             }
             if (maps.mask) {
-                const int q = valid ? int(p.y + .5f) * t.width + column(t, int(s.x + s.u + .5f)) : 0;
+                // Edge-clamp the warped mask instead of zeroing OOB pixels, so segmented foregrounds
+                // touching the frame border are not carved by mask opacity penalties.
+                const int qy = line(t, static_cast<int>(floorf(p.y + .5f)));
+                const int qx = column(t, static_cast<int>(floorf(p.x + .5f)));
+                const int q = qy * t.width + qx;
                 if (maps.mask_float)
-                    static_cast<float*>(maps.out_mask)[a] = valid ? static_cast<const float*>(maps.mask)[q] : 0;
+                    static_cast<float*>(maps.out_mask)[a] = static_cast<const float*>(maps.mask)[q];
                 else
-                    static_cast<uint8_t*>(maps.out_mask)[a] = valid ? static_cast<const uint8_t*>(maps.mask)[q] : 0;
+                    static_cast<uint8_t*>(maps.out_mask)[a] = static_cast<const uint8_t*>(maps.mask)[q];
             }
             if (maps.structure)
                 maps.out_structure[a] = valid ? (maps.structure_u8 ? linear(static_cast<const uint8_t*>(maps.structure), t, s)
@@ -272,13 +361,18 @@ namespace lfs::training {
                     continue;
                 if ((!seam && (xx == 0 || xx == t.w - 1)) || yy == 0 || yy == t.h - 1)
                     continue;
+                const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
                 float w = 1;
                 if (weight) {
-                    w = float_weight ? static_cast<const float*>(weight)[a] : float(static_cast<const uint8_t*>(weight)[a] > 0);
-                    if (!(w > 0))
+                    const auto read_w = [&](int idx_w) {
+                        return float_weight ? static_cast<const float*>(weight)[idx_w]
+                                            : float(static_cast<const uint8_t*>(weight)[idx_w] > 0);
+                    };
+                    w = read_w(a);
+                    if (!(w > 0) || !(read_w(a + left) > 0) || !(read_w(a + right) > 0) ||
+                        !(read_w(a - t.w) > 0) || !(read_w(a + t.w) > 0))
                         continue;
                 }
-                const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
                 float q[5]{}, ss = 0;
                 for (int c = 0; c < 3; ++c) {
                     const int i = c * t.w * t.h + a;

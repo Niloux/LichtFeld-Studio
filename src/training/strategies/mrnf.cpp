@@ -2267,6 +2267,10 @@ namespace lfs::training {
                 // grow-only zero bounds (free-zero moments after compact).
                 ensure_joint_bounds_capacity(state->joint_bounds, new_size, cap,
                                              Device::CUDA, /*zero_all=*/true);
+                if (state->lazy_step.is_valid()) {
+                    ensure_lazy_step_capacity(state->lazy_step, new_size, cap, Device::CUDA,
+                                              static_cast<int32_t>(state->step_count), /*reset_all=*/true);
+                }
             } else if (pt == ParamType::ShN) {
                 compact_shN_swizzled(state->exp_avg, cap, 128);
                 state->size = lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
@@ -2286,8 +2290,8 @@ namespace lfs::training {
                 if (layout_rest_u32 > 0 && state->capacity > 0) {
                     const size_t logical_floats =
                         lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-                    state->grad = Tensor::zeros_direct(
-                        TensorShape({logical_floats}), state->capacity, Device::CUDA);
+                    state->grad = Tensor::zeros(
+                        TensorShape({logical_floats}), Device::CUDA);
                 } else {
                     state->grad = {};
                 }
@@ -2317,7 +2321,9 @@ namespace lfs::training {
                     break;
                 }
                 if (param_t && param_t->is_valid()) {
-                    if (cap > 0) {
+                    const bool pooled_grad =
+                        (pt == ParamType::Sh0 || pt == ParamType::SbParams);
+                    if (!pooled_grad && cap > 0) {
                         state->grad = Tensor::zeros_direct(
                             param_t->shape(), cap, param_t->device());
                     } else {

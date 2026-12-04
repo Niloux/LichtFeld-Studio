@@ -10,6 +10,7 @@
 #include "Ops.h"
 #include "SphericalBeta.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -74,7 +75,9 @@ namespace gsplat_lfs {
         cudaStream_t stream, TileRange tiles,
         float* median_depth,
         const ScreenFootprint& footprint,
-        int32_t* median_ids) {
+        int32_t* median_ids,
+        float* median_deltas,
+        const int32_t* vis_gids) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -96,7 +99,7 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,     \
             tile_offsets, flatten_ids,                               \
             renders, alphas, last_ids, stream, tiles, median_depth,  \
-            footprint, median_ids);                                  \
+            footprint, median_ids, median_deltas, vis_gids);         \
         break;
 
         switch (channels) {
@@ -180,7 +183,8 @@ namespace gsplat_lfs {
         float* blend_peak_out,
         const RenderGradPlanes& grad_planes,
         const bool edge_weight_fp16,
-        const ExtraDepthBwd& extra_depth) {
+        const ExtraDepthBwd& extra_depth,
+        const int32_t* vis_gids) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -214,7 +218,7 @@ namespace gsplat_lfs {
             densification_weight, densification_error, densification_error_map,     \
             edge_weight_map, edge_score_out, stream, tiles, footprint,              \
             color_variance, blend_peak_out, grad_planes, edge_weight_fp16,          \
-            extra_depth);                                                           \
+            extra_depth, vis_gids);                                                 \
         break;
 
         switch (channels) {
@@ -290,7 +294,11 @@ namespace gsplat_lfs {
         const float* cached_unit_rays,
         int32_t* median_ids,
         const float* sb_params,
-        uint32_t sb_lobes) {
+        uint32_t sb_lobes,
+        float* median_deltas,
+        const IntersectArenaHooks* arena_hooks,
+        const int32_t* vis_gids,
+        uint32_t nnz) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -316,8 +324,45 @@ namespace gsplat_lfs {
         // Use scales directly (scaling_modifier should be applied by caller if needed)
         const float* scaled_scales = scales;
         const float* const reference = reference_viewmats ? reference_viewmats : viewmats0;
+        const float* render_backgrounds = (render_mode == 1 || render_mode == 2 || render_mode == 6) ? nullptr : backgrounds;
+        const float* render_bg_images = (render_mode == 1 || render_mode == 2 || render_mode == 6) ? nullptr : bg_images;
+        const bool compact = (vis_gids != nullptr && C == 1);
+        const uint32_t active_n = compact ? nnz : N;
+        const int32_t* const active_vis_gids = compact ? vis_gids : nullptr;
 
         GutSubstageProfiler::instance().begin_fwd(N, stream);
+
+        if (compact && nnz == 0) {
+            const size_t tile_offsets_bytes =
+                (static_cast<size_t>(C) * tile_height * tile_width + 1u) * sizeof(int32_t);
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(result.tile_offsets, 0, tile_offsets_bytes, stream),
+                "gsplat empty-view tile_offsets zero");
+            result.isect_ids = nullptr;
+            result.isect_keys32 = nullptr;
+            result.flatten_ids = nullptr;
+            result.n_isects = 0;
+            result.n_sort = 0;
+            result.sub_tile_masks = false;
+            result.tile_order = nullptr;
+            result.batches.clear();
+            rasterize_to_pixels_from_world_3dgs_fwd(
+                means, quats, scaled_scales, result.colors, opacities,
+                render_backgrounds, render_bg_images, masks, result.compensations, result.dilations,
+                C, N, 0u, channels,
+                image_width, image_height, tile_size,
+                viewmats0, viewmats1, Ks, camera_model,
+                ut_params, rs_type,
+                radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                result.tile_offsets, result.flatten_ids,
+                result.render_colors, result.render_alphas, result.last_ids,
+                stream, {}, median_depth,
+                ScreenFootprint{.means2d = result.means2d, .conics = result.conics, .radii = result.radii,
+                                .tile_sub_masks = tile_sub_masks,
+                                .unit_rays = cached_unit_rays},
+                median_ids, median_deltas, active_vis_gids);
+            return;
+        }
 
         // Step 1: Projection
         {
@@ -331,7 +376,8 @@ namespace gsplat_lfs {
                 ut_params, rs_type,
                 radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                 result.radii, result.means2d, result.depths, result.conics,
-                result.compensations, result.dilations, stream);
+                result.compensations, result.dilations, stream,
+                active_n, active_vis_gids);
         }
 
         // Step 2: Compute viewing directions and evaluate SH. Nothing here needs the tile
@@ -341,25 +387,22 @@ namespace gsplat_lfs {
             if (render_mode == 0 || (render_mode >= 3 && render_mode != 6)) {
                 const bool use_sb = (sb_lobes > 0 && sb_params != nullptr);
                 if (sh_degree > 0 || use_sb) {
-                    compute_view_dirs(means, reference, C, N, result.dirs, stream);
+                    compute_view_dirs(means, reference, C, active_n, result.dirs, stream, active_vis_gids);
                 }
                 spherical_harmonics_streamed_fwd(
                     sh_degree, sh_layout_degree, (sh_degree > 0) ? result.dirs : nullptr,
-                    sh0, shN, C, N, result.colors, channels, stream, result.radii);
+                    sh0, shN, C, active_n, result.colors, channels, stream, result.radii, active_vis_gids);
                 if (use_sb) {
                     launch_spherical_beta_add_fwd_kernel(
                         result.dirs, sb_params, result.radii,
-                        sb_lobes, C, N, channels, result.colors, stream);
+                        sb_lobes, C, active_n, channels, result.colors, stream, active_vis_gids);
                 }
             }
             if (channels == 8) {
                 geometry_features_fwd(means, quats, scales, reference, result.colors,
-                                      N, C, channels, camera_model, stream, result.radii);
+                                      active_n, C, channels, camera_model, stream, result.radii, active_vis_gids);
             }
         }
-
-        const float* render_backgrounds = (render_mode == 1 || render_mode == 2 || render_mode == 6) ? nullptr : backgrounds;
-        const float* render_bg_images = (render_mode == 1 || render_mode == 2 || render_mode == 6) ? nullptr : bg_images;
 
         // A tile batch is intersected again for its backward, so pruning its keys would be lost.
         auto render = [&](const IntersectTileResult& batch, TileRange tiles) {
@@ -395,23 +438,27 @@ namespace gsplat_lfs {
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = micro_ok ? batch.tile_order : nullptr},
-                median_ids);
+                median_ids, median_deltas, active_vis_gids);
         };
 
-        // Step 3: Tile intersection. The first call retains the existing speculative warm-cache path.
-        auto intersect = [&](TileRange tiles, const IntersectQueuedFn& before_count_wait = {}) {
+        // Step 3: Tile intersection.
+        auto intersect = [&](TileRange tiles, const IntersectQueuedFn& before_count_wait = {},
+                             const IntersectArenaHooks* hooks = nullptr) {
             return intersect_tile(result.means2d, result.radii, result.depths,
-                                  nullptr, nullptr, C, N, tile_size, tile_width, tile_height,
+                                  nullptr, nullptr, C, active_n, tile_size, tile_width, tile_height,
                                   true, result.tiles_per_gauss, stream, result.tile_offsets, tiles,
-                                  result.conics, tile_sub_masks, before_count_wait);
+                                  result.conics, tile_sub_masks, before_count_wait, hooks);
         };
-        // A warm cache queues its pairs before the host waits for their count; rendering them
-        // right away keeps the GPU busy through that wait. A list that turns out short is redone.
+        // When using the TLS cache fallback, a warm cache queues pairs before count wait;
+        // when using the phase arena, Pass 0 sizes and partitions into bands upfront.
         IntersectTileResult speculative{};
-        const auto whole = intersect({}, [&](const IntersectTileResult& queued) {
-            speculative = queued;
-            render(queued, {});
-        });
+        const auto whole = intersect(
+            {},
+            [&](const IntersectTileResult& queued) {
+                speculative = queued;
+                render(queued, {});
+            },
+            arena_hooks);
         result.n_isects = whole.n_isects;
         result.batches.clear();
         if (whole.n_isects == 0 || whole.n_sort > 0) {
@@ -425,9 +472,22 @@ namespace gsplat_lfs {
             return;
         }
         // Only the exceptional path counts additional ranges. Recursion depth
-        // is at most 31; every successful leaf fits the bounded pair cache.
+        // is at most 31; every successful leaf fits the bounded pair budget.
+        IntersectArenaHooks batch_hooks{};
+        const IntersectArenaHooks* batch_hooks_ptr = nullptr;
+        size_t batch_mark = 0;
+        if (arena_hooks != nullptr) {
+            batch_hooks = *arena_hooks;
+            batch_hooks.retain_outputs = false;
+            batch_hooks.retain_current = {};
+            batch_hooks_ptr = &batch_hooks;
+            batch_mark = batch_hooks.mark();
+        }
         auto visit = [&](auto&& self, TileRange tiles) -> void {
-            const auto batch = intersect(tiles);
+            if (batch_hooks_ptr != nullptr) {
+                batch_hooks.rewind(batch_mark);
+            }
+            const auto batch = intersect(tiles, {}, batch_hooks_ptr);
             if (batch.n_isects > 0 && batch.n_sort == 0) {
                 LFS_ASSERT(tiles.end - tiles.begin > 1);
                 const uint32_t mid = tiles.begin + (tiles.end - tiles.begin) / 2;
@@ -521,14 +581,17 @@ namespace gsplat_lfs {
         float* color_grad_workspace,
         const float* cached_unit_rays,
         const RenderGradPlanes& grad_planes,
-        const std::function<void(const float*, const float*, uint32_t, cudaStream_t)>& on_sh_colors_ready,
+        const std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)>& on_sh_colors_ready,
         const uint32_t* tile_keys32,
         const bool edge_weight_fp16,
         const int32_t* tile_order,
         const ExtraDepthBwd& extra_depth,
         const float* sb_params,
         uint32_t sb_lobes,
-        float* v_sb_params) {
+        float* v_sb_params,
+        const IntersectArenaHooks* arena_hooks,
+        const int32_t* vis_gids,
+        uint32_t nnz) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -542,9 +605,13 @@ namespace gsplat_lfs {
         const float* render_backgrounds = (render_mode == 1 || render_mode == 2) ? nullptr : backgrounds;
         const float* render_bg_images = (render_mode == 1 || render_mode == 2) ? nullptr : bg_images;
         const float* const reference = reference_viewmats ? reference_viewmats : viewmats0;
+        const bool compact = (vis_gids != nullptr && C == 1);
+        const uint32_t active_n = compact ? nnz : N;
+        const int32_t* const active_vis_gids = compact ? vis_gids : nullptr;
+        const uint32_t color_n = compact ? std::max<uint32_t>(nnz, 1u) : N;
 
         const size_t color_values = checked_multiply(
-            checked_multiply(static_cast<size_t>(C), static_cast<size_t>(N),
+            checked_multiply(static_cast<size_t>(C), static_cast<size_t>(color_n),
                              "gsplat backward color elements"),
             static_cast<size_t>(channels), "gsplat backward color elements");
         const size_t color_bytes = checked_bytes(
@@ -579,7 +646,7 @@ namespace gsplat_lfs {
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = (batches.empty() && C == 1) ? tile_order : nullptr},
-                color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth);
+                color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, active_vis_gids);
         };
         GutSubstageProfiler::instance().begin_bwd(stream);
         {
@@ -589,13 +656,17 @@ namespace gsplat_lfs {
             } else {
                 const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
                 const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
+                const size_t batch_mark = arena_hooks != nullptr ? arena_hooks->mark() : 0;
                 for (const auto& saved : batches) {
                     if (saved.count == 0)
                         continue;
+                    if (arena_hooks != nullptr) {
+                        arena_hooks->rewind(batch_mark);
+                    }
                     const auto batch = intersect_tile(means2d, radii, depths, nullptr, nullptr,
-                                                      C, N, tile_size, tile_width, tile_height, true,
+                                                      C, active_n, tile_size, tile_width, tile_height, true,
                                                       tiles_per_gauss, stream, const_cast<int32_t*>(tile_offsets), saved.tiles,
-                                                      conics, tile_sub_masks);
+                                                      conics, tile_sub_masks, {}, arena_hooks);
                     LFS_ASSERT(batch.n_isects == saved.count && batch.n_sort > 0);
                     flatten_ids = batch.flatten_ids;
                     tile_keys = (!batch.isect_keys32 && batch.sub_tile_masks) ? batch.isect_ids : nullptr;
@@ -603,28 +674,65 @@ namespace gsplat_lfs {
                     n_isects = static_cast<uint32_t>(batch.n_sort);
                     render_backward(saved.tiles);
                 }
+                if (arena_hooks != nullptr) {
+                    arena_hooks->rewind(batch_mark);
+                }
             }
         }
 
         {
             GutProfScope prof_gsh(GutProfStage::GeomShBwd, stream);
-            if (channels == 8) {
+            if (channels == 8 && active_n > 0) {
                 geometry_features_bwd(means, quats, scales, reference, v_colors, v_means, v_quats,
-                                      N, C, channels, camera_model, stream);
+                                      active_n, C, channels, camera_model, stream, active_vis_gids);
             }
 
             // Backward through SH, straight into the optimizer's gradients
             if (render_mode == 0 || render_mode >= 3) {
-                spherical_harmonics_streamed_bwd(
-                    sh_degree, sh_layout_degree, dirs, v_colors, C, N, channels,
-                    v_sh0, v_shN, stream);
-                if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {
-                    launch_spherical_beta_bwd_kernel(
-                        dirs, sb_params, v_colors,
-                        sb_lobes, C, N, channels, v_sb_params, v_means, stream);
+                if (active_n > 0) {
+                    spherical_harmonics_streamed_bwd(
+                        sh_degree, sh_layout_degree, dirs, v_colors, C, active_n, channels,
+                        v_sh0, v_shN, stream, active_vis_gids);
+                    if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {
+                        launch_spherical_beta_bwd_kernel(
+                            dirs, sb_params, v_colors,
+                            sb_lobes, C, active_n, channels, v_sb_params, v_means, stream, active_vis_gids);
+                    }
                 }
                 if (on_sh_colors_ready) {
-                    on_sh_colors_ready(v_colors, dirs, channels, stream);
+                    if (compact && N > 0) {
+                        const size_t map_bytes = static_cast<size_t>(N) * sizeof(int32_t);
+                        int32_t* gid_to_vis = nullptr;
+                        bool used_arena = false;
+                        size_t saved_mark = 0;
+                        if (arena_hooks != nullptr) {
+                            saved_mark = arena_hooks->mark();
+                            gid_to_vis = reinterpret_cast<int32_t*>(arena_hooks->allocate(map_bytes));
+                            used_arena = true;
+                        } else {
+                            LFS_CUDA_CHECK_MSG(
+                                cudaMallocAsync(&gid_to_vis, map_bytes, stream),
+                                "gsplat backward gid_to_vis alloc");
+                        }
+                        struct GidToVisGuard {
+                            const IntersectArenaHooks* hooks = nullptr;
+                            bool used_arena = false;
+                            size_t saved_mark = 0;
+                            int32_t* ptr = nullptr;
+                            cudaStream_t stream = nullptr;
+                            ~GidToVisGuard() {
+                                if (used_arena && hooks != nullptr) {
+                                    hooks->rewind(saved_mark);
+                                } else if (ptr != nullptr) {
+                                    (void)cudaFreeAsync(ptr, stream);
+                                }
+                            }
+                        } guard{arena_hooks, used_arena, saved_mark, gid_to_vis, stream};
+                        launch_scatter_gid_to_vis(active_vis_gids, nnz, N, gid_to_vis, stream);
+                        on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                    } else {
+                        on_sh_colors_ready(v_colors, dirs, channels, nullptr, stream);
+                    }
                 }
             }
         }

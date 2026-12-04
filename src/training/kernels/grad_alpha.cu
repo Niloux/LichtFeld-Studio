@@ -378,29 +378,74 @@ namespace lfs::training::kernels {
     __global__ void random_background_kernel(
         float* __restrict__ output,
         const int HW,
-        const uint32_t seed) {
+        const uint32_t seed,
+        const float power) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (idx >= HW)
             return;
 
         const uint32_t base = seed ^ static_cast<uint32_t>(idx);
-        output[idx] = uint_to_float(pcg_hash(base));
-        output[HW + idx] = uint_to_float(pcg_hash(base + 0x9E3779B9u));
-        output[2 * HW + idx] = uint_to_float(pcg_hash(base + 0x6C8E9CF9u));
+        float r = uint_to_float(pcg_hash(base));
+        float g = uint_to_float(pcg_hash(base + 0x9E3779B9u));
+        float b = uint_to_float(pcg_hash(base + 0x6C8E9CF9u));
+        if (power != 1.0f) {
+            r = powf(fmaxf(r, 1.0e-6f), power);
+            g = powf(fmaxf(g, 1.0e-6f), power);
+            b = powf(fmaxf(b, 1.0e-6f), power);
+        }
+        output[idx] = r;
+        output[HW + idx] = g;
+        output[2 * HW + idx] = b;
     }
 
     void launch_random_background(
         float* output,
         const int H, const int W,
         const uint64_t seed,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float power) {
         stream = resolve_stream(stream);
         const int HW = H * W;
         const unsigned int blocks = num_blocks_1d(HW);
         random_background_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
-            output, HW, static_cast<uint32_t>(seed));
+            output, HW, static_cast<uint32_t>(seed), power);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.random_background");
+    }
+
+    __global__ void apply_saturation_mask_kernel(
+        const float* __restrict__ rendered,
+        const float* __restrict__ target,
+        const float* __restrict__ existing_weight,
+        float* __restrict__ out_weight,
+        const int HW,
+        const float threshold) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= HW)
+            return;
+
+        const float pred_max = fmaxf(rendered[idx], fmaxf(rendered[HW + idx], rendered[2 * HW + idx]));
+        const float gt_max = fmaxf(target[idx], fmaxf(target[HW + idx], target[2 * HW + idx]));
+        const bool both_saturated = (pred_max >= threshold) && (gt_max >= threshold);
+        out_weight[idx] = both_saturated ? 0.0f : (existing_weight ? existing_weight[idx] : 1.0f);
+    }
+
+    void launch_apply_saturation_mask(
+        const float* rendered,
+        const float* target,
+        const float* existing_weight,
+        float* out_weight,
+        const int H, const int W,
+        const float threshold,
+        cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        const int HW = H * W;
+        if (HW <= 0)
+            return;
+        const unsigned int blocks = num_blocks_1d(HW);
+        apply_saturation_mask_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+            rendered, target, existing_weight, out_weight, HW, threshold);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask");
     }
 
 } // namespace lfs::training::kernels

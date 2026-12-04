@@ -12,12 +12,14 @@ namespace gsplat_lfs {
                                const float* viewmats, float* features,
                                uint32_t N, uint32_t C, uint32_t channels,
                                CameraModelType model, cudaStream_t stream,
-                               const int32_t* radii = nullptr);
+                               const int32_t* radii = nullptr,
+                               const int32_t* vis_gids = nullptr);
     void geometry_features_bwd(const float* means, const float* quats, const float* scales,
                                const float* viewmats, const float* grad_features,
                                float* grad_means, float* grad_quats,
                                uint32_t N, uint32_t C, uint32_t channels,
-                               CameraModelType model, cudaStream_t stream);
+                               CameraModelType model, cudaStream_t stream,
+                               const int32_t* vis_gids = nullptr);
     void flatten_scale_grad(const float* scales, float* grad_scales, uint32_t N,
                             float weight, cudaStream_t stream, const float* blend_peak = nullptr);
     void geometry_camera_rays(float* rays, uint32_t width, uint32_t height,
