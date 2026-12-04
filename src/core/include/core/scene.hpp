@@ -798,6 +798,9 @@ namespace lfs::core {
         // touched.
         size_t rebaseCameraAssetPaths(const std::filesystem::path& old_root,
                                       const std::filesystem::path& new_root);
+        // Synchronizes each camera SceneNode mirror string (image/mask/depth_path) with
+        // its underlying Camera object after out-of-band discovery. Returns nodes updated.
+        size_t syncCameraAssetPaths(bool emit_mask_mutation = true, bool transient = true);
         // Aligns each camera's has_image with whether its image_path is a regular
         // file. Empty image_path is left unchanged (dummy/test cameras). Returns
         // the image names of cameras whose files are currently missing.
@@ -833,7 +836,7 @@ namespace lfs::core {
         [[nodiscard]] NodeId getTrainingModelNodeId() const;
 
         void setTrainingModel(std::unique_ptr<lfs::core::SplatData> splat_data, const std::string& name);
-        void syncTrainingModelTopology(size_t gaussian_count);
+        void syncTrainingModelTopology(size_t gaussian_count, bool notify_viewport = true);
 
         size_t getNodeCount() const { return nodes_.size(); }
         size_t getTotalGaussianCount() const;
@@ -852,14 +855,18 @@ namespace lfs::core {
         [[nodiscard]] std::vector<glm::mat4> getVisibleCameraSceneTransforms() const;
         [[nodiscard]] std::optional<glm::mat4> getCameraSceneTransformByUid(int uid) const;
 
-        void invalidateCache() {
+        void invalidateCache(const bool notify_viewport = true) {
             // Visibility rebuilds caches too; only geometry writers advance collision content.
             bounds_generation_.fetch_add(1, std::memory_order_release);
             model_cache_valid_.store(false, std::memory_order_release);
             transform_cache_valid_.store(false, std::memory_order_release);
             cached_visible_selection_indices_.reset();
             invalidateVisibleSelectionMaskCache();
-            publishRenderInvalidation();
+            if (notify_viewport) {
+                publishRenderInvalidation();
+            } else {
+                render_generation_.fetch_add(1, std::memory_order_acq_rel);
+            }
         }
         void invalidateTransformCache() {
             transform_cache_valid_.store(false, std::memory_order_release);

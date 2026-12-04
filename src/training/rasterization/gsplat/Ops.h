@@ -468,7 +468,9 @@ namespace gsplat_lfs {
         // [C, tile_height, tile_width] live sub-tile bits; pairs only reach those sub-tiles.
         const uint32_t* tile_sub_masks = nullptr,
         const float* cached_unit_rays = nullptr,
-        int32_t* median_ids = nullptr);
+        int32_t* median_ids = nullptr,
+        const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
+        uint32_t sb_lobes = 0);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -548,6 +550,9 @@ namespace gsplat_lfs {
         const uint32_t* tile_keys32 = nullptr,
         bool edge_weight_fp16 = false,
         const int32_t* tile_order = nullptr,
-        const ExtraDepthBwd& extra_depth = {});
+        const ExtraDepthBwd& extra_depth = {},
+        const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
+        uint32_t sb_lobes = 0,
+        float* v_sb_params = nullptr);    // [N, sb_lobes * 6], accumulated
 
 } // namespace gsplat_lfs

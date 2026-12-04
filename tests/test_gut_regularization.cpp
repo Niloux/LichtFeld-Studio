@@ -68,6 +68,70 @@ namespace {
 
 } // namespace
 
+TEST_F(GutRegularizationTest, VisibleOpacityUsesCombinedViewCoverageAndEachProjectedMipCompensation) {
+    constexpr size_t count = 4;
+    auto logits = Tensor::zeros({count}, Device::CUDA);
+    auto coverage = Tensor::from_vector({16.0f, 16.0f, 0.0f, 16.0f}, {count}, Device::CUDA);
+    auto gradient = Tensor::ones({count}, Device::CUDA);
+    auto view_compensation = Tensor::zeros({count}, Device::CUDA);
+    auto first_tile = Tensor::from_vector(std::vector<int32_t>{3, 3, 0, 0, 2, 2, 1, 1}, {count, 2}, Device::CUDA);
+    auto second_tile = Tensor::from_vector(std::vector<int32_t>{0, 0, 3, 3, 0, 0, 0, 0}, {count, 2}, Device::CUDA);
+    auto tile_compensation = Tensor::from_vector({0.5f, 1.0f, 0.7f, 1.0f}, {count}, Device::CUDA);
+    const auto stream = getCurrentCUDAStream();
+    for (const auto* tile : {&first_tile, &second_tile}) {
+        kernels::capture_gut_mip_compensation(
+            tile->ptr<int32_t>(), tile_compensation.ptr<float>(), view_compensation.ptr<float>(), count, stream);
+    }
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.9f, 1.0f / 1024.0f, stream);
+    const auto actual = gradient.cpu().to_vector();
+    const auto expected = [](float compensation) {
+        const float visible_weight = 16.0f / 1024.0f;
+        const float effective_opacity = 0.5f * compensation;
+        const float area = visible_weight / effective_opacity;
+        const float transparency = 1.0f - effective_opacity;
+        return 1.0f + 0.9f * area * (1.0f + 6000.0f * area * transparency) *
+                          visible_weight * transparency * transparency * 0.5f;
+    };
+    EXPECT_NEAR(actual[0], expected(0.5f), 1e-6f);
+    EXPECT_NEAR(actual[1], expected(1.0f), 1e-6f);
+    EXPECT_FLOAT_EQ(actual[2], 1.0f);
+    EXPECT_NEAR(actual[3], expected(1.0f), 1e-6f);
+}
+
+TEST_F(GutRegularizationTest, VisibleOpacityHandlesEmptyNullAndZeroAreaGuards) {
+    constexpr size_t count = 4;
+    auto logits = Tensor::zeros({count}, Device::CUDA);
+    auto coverage = Tensor::ones({count}, Device::CUDA);
+    auto gradient = Tensor::ones({count}, Device::CUDA);
+    auto view_compensation = Tensor::zeros({count}, Device::CUDA);
+    auto radii = Tensor::from_vector(std::vector<int32_t>{2, 2, 2, 2, 2, 2, 2, 2}, {count, 2}, Device::CUDA);
+    auto tile_comp = Tensor::full({count}, 0.5f, Device::CUDA);
+
+    // Null stream, zero count, and invalid pointers must return cleanly without CUDA errors.
+    kernels::capture_gut_mip_compensation(nullptr, tile_comp.ptr<float>(), view_compensation.ptr<float>(), count, nullptr);
+    kernels::capture_gut_mip_compensation(radii.ptr<int32_t>(), tile_comp.ptr<float>(), view_compensation.ptr<float>(), 0, nullptr);
+    kernels::capture_gut_mip_compensation(radii.ptr<int32_t>(), tile_comp.ptr<float>(), view_compensation.ptr<float>(), count, nullptr);
+    EXPECT_EQ(view_compensation.cpu().to_vector(), (std::vector<float>{0.5f, 0.5f, 0.5f, 0.5f}));
+
+    // Zero weight, zero inverse_image_area, zero count, and null pointers leave gradient untouched.
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), 0, 0.9f, 1.0f / 1024.0f, nullptr);
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.0f, 1.0f / 1024.0f, nullptr);
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), coverage.ptr<float>(), view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.9f, 0.0f, nullptr);
+    kernels::launch_gut_visible_opacity_regularization(
+        logits.ptr<float>(), nullptr, view_compensation.ptr<float>(),
+        gradient.ptr<float>(), count, 0.9f, 1.0f / 1024.0f, nullptr);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(gradient.cpu().to_vector(), (std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f}));
+}
+
 TEST_F(GutRegularizationTest, EffectiveRankGradientIsTheReportedLossDerivative) {
     Params p;
     constexpr float weight = 0.3f;

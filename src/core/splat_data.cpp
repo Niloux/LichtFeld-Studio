@@ -32,6 +32,8 @@
 #include <format>
 #include <ios>
 #include <limits>
+#include <numbers>
+#include <random>
 #include <stdexcept>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -199,9 +201,12 @@ namespace {
                                             std::string_view name,
                                             lfs::core::DataType dtype = lfs::core::DataType::Float32) {
         using namespace lfs::core;
-        Tensor tensor = allocator
+        const bool use_allocator = allocator && name != "SplatData.sb_params";
+        const size_t rows = shape.rank() > 0 ? shape[0] : 0;
+        const size_t alloc_capacity = std::max(capacity, rows);
+        Tensor tensor = use_allocator
                             ? allocator(shape, capacity, dtype, name)
-                            : Tensor::zeros_direct(shape, capacity, Device::CUDA, dtype);
+                            : Tensor::zeros_direct(shape, alloc_capacity, Device::CUDA, dtype);
         tensor.set_name(std::string{name});
         return tensor;
     }
@@ -902,14 +907,14 @@ namespace lfs::core {
         return {};
     }
 
-    SplatData SplatData::clone() const {
-        // Tensor::clone() copies neither the name nor the row capacity.
-        const auto cloned = [](const Tensor& src, const char* name = nullptr) {
+    template <typename CopyTensor>
+    SplatData SplatData::copy_with(const CopyTensor& copy_tensor) const {
+        // Tensor copies carry neither the name nor the row capacity.
+        const auto copied = [&](const Tensor& src, const char* name) {
             if (!src.is_valid())
                 return Tensor{};
-            Tensor t = src.clone();
-            if (name)
-                t.set_name(name);
+            Tensor t = copy_tensor(src);
+            t.set_name(name);
             return t;
         };
 
@@ -917,16 +922,18 @@ namespace lfs::core {
         copy._max_sh_degree = _max_sh_degree;
         copy._active_sh_degree = _active_sh_degree;
         copy._scene_scale = _scene_scale;
-        copy._means = cloned(_means, "splat.positions");
-        copy._sh0 = cloned(_sh0, "splat.sh0");
-        copy._shN = cloned(_shN, "splat.shN");
-        copy._shN_value_bounds = cloned(_shN_value_bounds, "splat.shN_value_bounds");
-        copy._scaling = cloned(_scaling, "splat.scaling");
-        copy._rotation = cloned(_rotation, "splat.rotation");
-        copy._opacity = cloned(_opacity, "splat.opacity");
-        copy._densification_info = cloned(_densification_info, "splat.densification_info");
-        copy._max_screen_share = cloned(_max_screen_share, "splat.max_screen_share");
-        copy._deleted = cloned(_deleted, "splat.deleted_mask");
+        copy._means = copied(_means, "splat.positions");
+        copy._sh0 = copied(_sh0, "splat.sh0");
+        copy._shN = copied(_shN, "splat.shN");
+        copy._shN_value_bounds = copied(_shN_value_bounds, "splat.shN_value_bounds");
+        copy._scaling = copied(_scaling, "splat.scaling");
+        copy._rotation = copied(_rotation, "splat.rotation");
+        copy._opacity = copied(_opacity, "splat.opacity");
+        copy._sb_params = copied(_sb_params, "splat.sb_params");
+        copy._sb_lobes = _sb_lobes;
+        copy._densification_info = copied(_densification_info, "splat.densification_info");
+        copy._max_screen_share = copied(_max_screen_share, "splat.max_screen_share");
+        copy._deleted = copied(_deleted, "splat.deleted_mask");
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         // q16 degree validation requires shN row capacity >= its reserved row count.
@@ -935,6 +942,14 @@ namespace lfs::core {
             copy._shN.reserve(copy._shN.shape()[0]);
         }
         return copy;
+    }
+
+    SplatData SplatData::clone() const {
+        return copy_with([](const Tensor& src) { return src.clone(); });
+    }
+
+    SplatData SplatData::to(const Device device) const {
+        return copy_with([device](const Tensor& src) { return src.device() == device ? src.clone() : src.to(device); });
     }
 
     SplatData SplatData::clone_async(const cudaStream_t stream) const {
@@ -970,6 +985,8 @@ namespace lfs::core {
         copy._scaling = clone_tensor(_scaling);
         copy._rotation = clone_tensor(_rotation);
         copy._opacity = clone_tensor(_opacity);
+        copy._sb_params = clone_tensor(_sb_params);
+        copy._sb_lobes = _sb_lobes;
         copy._densification_info = clone_tensor(_densification_info);
         copy._max_screen_share = clone_tensor(_max_screen_share);
         copy._deleted = clone_tensor(_deleted);
@@ -996,6 +1013,8 @@ namespace lfs::core {
           _scaling(std::move(other._scaling)),
           _rotation(std::move(other._rotation)),
           _opacity(std::move(other._opacity)),
+          _sb_params(std::move(other._sb_params)),
+          _sb_lobes(other._sb_lobes),
           _densification_info(std::move(other._densification_info)),
           _max_screen_share(std::move(other._max_screen_share)),
           _deleted(std::move(other._deleted)),
@@ -1010,6 +1029,7 @@ namespace lfs::core {
         other._active_sh_degree = 0;
         other._max_sh_degree = 0;
         other._scene_scale = 0.0f;
+        other._sb_lobes = 0;
         other._deleted_count.store(0, std::memory_order_relaxed);
         other._deleted_mask_version.store(0, std::memory_order_relaxed);
         other._param_layout_generation = 0;
@@ -1031,6 +1051,9 @@ namespace lfs::core {
             _scaling = std::move(other._scaling);
             _rotation = std::move(other._rotation);
             _opacity = std::move(other._opacity);
+            _sb_params = std::move(other._sb_params);
+            _sb_lobes = other._sb_lobes;
+            other._sb_lobes = 0;
             _densification_info = std::move(other._densification_info);
             _max_screen_share = std::move(other._max_screen_share);
             _deleted = std::move(other._deleted);
@@ -1122,6 +1145,7 @@ namespace lfs::core {
             &_scaling,
             &_rotation,
             &_opacity,
+            &_sb_params,
             &_deleted,
             &_densification_info,
             &_max_screen_share,
@@ -1867,6 +1891,97 @@ namespace lfs::core {
             grow_direct(_rotation, capacity);
         if (_opacity.is_valid())
             grow_direct(_opacity, capacity);
+        if (_sb_params.is_valid())
+            grow_direct(_sb_params, capacity);
+    }
+
+    void SplatData::set_sb_params(Tensor sb_params, const int sb_lobes) {
+        if (sb_lobes <= 0 || !sb_params.is_valid()) {
+            clear_spherical_beta();
+            return;
+        }
+        if (sb_lobes > MAX_SB_LOBES || sb_params.ndim() != 2 ||
+            sb_params.shape()[1] != static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE ||
+            sb_params.dtype() != DataType::Float32) {
+            throw std::invalid_argument(std::format(
+                "Spherical Beta parameters must be float32 [N, {}], got {}",
+                static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE, sb_params.shape().str()));
+        }
+        if (_means.is_valid() && sb_params.shape()[0] != size()) {
+            throw std::invalid_argument(std::format(
+                "Spherical Beta row count ({}) does not match splat count ({})",
+                sb_params.shape()[0], size()));
+        }
+        _sb_params = sb_params.device() == Device::CUDA ? std::move(sb_params) : sb_params.cuda();
+        if (!_sb_params.is_contiguous())
+            _sb_params = _sb_params.contiguous();
+        _sb_params.set_name("splat.sb_params");
+        _sb_lobes = sb_lobes;
+    }
+
+    void SplatData::clear_spherical_beta() {
+        _sb_params = Tensor{};
+        _sb_lobes = 0;
+    }
+
+    void SplatData::reserve_spherical_beta(const size_t capacity) {
+        if (!has_spherical_beta() || _sb_params.capacity() >= capacity)
+            return;
+        auto grown = Tensor::zeros_direct(_sb_params.shape(), capacity, _sb_params.device(), _sb_params.dtype());
+        if (_sb_params.numel() > 0 && _sb_params.data_ptr() && grown.data_ptr()) {
+            const cudaStream_t stream = prepare_inputs_for_stream({&_sb_params}, grown.stream());
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                grown.data_ptr(), _sb_params.data_ptr(),
+                _sb_params.bytes(), cudaMemcpyDeviceToDevice, stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        grown.set_name("splat.sb_params");
+        _sb_params = std::move(grown);
+    }
+
+    void SplatData::init_spherical_beta(const int sb_lobes, const float min_beta) {
+        if (sb_lobes <= 0) {
+            clear_spherical_beta();
+            return;
+        }
+        if (sb_lobes > MAX_SB_LOBES) {
+            throw std::invalid_argument(std::format(
+                "Spherical Beta supports at most {} lobes (got {})", MAX_SB_LOBES, sb_lobes));
+        }
+        const size_t n = _means.is_valid() ? static_cast<size_t>(_means.shape()[0]) : 0;
+        const size_t cols = static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE;
+        const size_t capacity = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
+        Tensor device = Tensor::zeros_direct({n, cols}, std::max<size_t>(capacity, 1), Device::CUDA);
+        if (n > 0)
+            device.copy_from(make_spherical_beta_rows(n, sb_lobes, 0xB17AB17Au, min_beta));
+        device.set_name("splat.sb_params");
+        _sb_params = std::move(device);
+        _sb_lobes = sb_lobes;
+    }
+
+    Tensor SplatData::make_spherical_beta_rows(const size_t n, const int sb_lobes, const uint32_t seed,
+                                             const float min_beta) {
+        const size_t cols = static_cast<size_t>(std::max(sb_lobes, 0)) * SB_PARAMS_PER_LOBE;
+        // Per lobe [r, g, b, theta, phi, beta]: dark rgb (-0.5 -> softplus ~0.0044),
+        // sphere-uniform direction (acos(1 - 2u)), and beta clamped to [max(0, min_beta), 4].
+        Tensor host = Tensor::zeros({n, cols}, Device::CPU);
+        if (n > 0 && cols > 0) {
+            float* const p = host.ptr<float>();
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+            constexpr float kPi = std::numbers::pi_v<float>;
+            const float init_beta = std::clamp(std::max(0.0f, min_beta), -4.0f, 4.0f);
+            for (size_t i = 0; i < n * static_cast<size_t>(sb_lobes); ++i) {
+                float* const lobe = p + i * SB_PARAMS_PER_LOBE;
+                lobe[0] = -0.5f;
+                lobe[1] = -0.5f;
+                lobe[2] = -0.5f;
+                lobe[3] = std::acos(std::clamp(1.0f - 2.0f * u01(rng), -1.0f, 1.0f));
+                lobe[4] = 2.0f * kPi * u01(rng);
+                lobe[5] = init_beta;
+            }
+        }
+        return host.cuda();
     }
 
     // ========== SOFT DELETION ==========
@@ -2060,6 +2175,8 @@ namespace lfs::core {
         Tensor saved_scaling = _scaling;
         Tensor saved_rotation = _rotation;
         Tensor saved_opacity = _opacity;
+        Tensor saved_sb_params = _sb_params;
+        const int saved_sb_lobes = _sb_lobes;
         Tensor saved_shN = _shN;
         Tensor saved_bounds = _shN_value_bounds;
         Tensor saved_deleted = _deleted;
@@ -2073,6 +2190,8 @@ namespace lfs::core {
             _scaling = saved_scaling;
             _rotation = saved_rotation;
             _opacity = saved_opacity;
+            _sb_params = saved_sb_params;
+            _sb_lobes = saved_sb_lobes;
             _shN = saved_shN;
             _shN_value_bounds = saved_bounds;
             _deleted = saved_deleted;
@@ -2093,6 +2212,11 @@ namespace lfs::core {
             Tensor gathered_scaling = gather_rows(_scaling);
             Tensor gathered_rotation = gather_rows(_rotation);
             Tensor gathered_opacity = gather_rows(_opacity);
+            Tensor gathered_sb_params;
+            if (has_spherical_beta()) {
+                gathered_sb_params = gather_rows(_sb_params);
+                gathered_sb_params.set_name("splat.sb_params");
+            }
 
             if (gathered_means.size(0) != new_size || gathered_sh0.size(0) != new_size ||
                 gathered_scaling.size(0) != new_size || gathered_rotation.size(0) != new_size ||
@@ -2145,6 +2269,11 @@ namespace lfs::core {
             _scaling = std::move(new_scaling);
             _rotation = std::move(new_rotation);
             _opacity = std::move(new_opacity);
+            if (gathered_sb_params.is_valid()) {
+                _sb_params = std::move(gathered_sb_params);
+            } else {
+                clear_spherical_beta();
+            }
 
             if (gathered_shN.is_valid()) {
                 _shN_value_bounds = Tensor{};
@@ -2175,8 +2304,12 @@ namespace lfs::core {
 
     namespace {
         constexpr uint32_t SPLAT_DATA_MAGIC = 0x4C465350; // "LFSP"
-        constexpr uint32_t SPLAT_DATA_VERSION = 4;
+        // v4: frozen ranges. v5: Spherical Beta lobes (written only when present, so
+        // models without lobes keep the v4 byte layout).
+        constexpr uint32_t SPLAT_DATA_VERSION = 5;
+        constexpr uint32_t SPLAT_DATA_VERSION_NO_SPHERICAL_BETA = 4;
         constexpr uint32_t SPLAT_DATA_MIN_VERSION_FROZEN_RANGES = 4;
+        constexpr uint32_t SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA = 5;
 
         void validate_frozen_ranges(
             const std::vector<SplatData::FrozenRange>& ranges,
@@ -2201,8 +2334,11 @@ namespace lfs::core {
 
     void SplatData::serialize(std::ostream& os) const {
         validate_frozen_ranges(_frozen_ranges, size());
+        const bool write_spherical_beta = has_spherical_beta();
+        const uint32_t version =
+            write_spherical_beta ? SPLAT_DATA_VERSION : SPLAT_DATA_VERSION_NO_SPHERICAL_BETA;
         os.write(reinterpret_cast<const char*>(&SPLAT_DATA_MAGIC), sizeof(SPLAT_DATA_MAGIC));
-        os.write(reinterpret_cast<const char*>(&SPLAT_DATA_VERSION), sizeof(SPLAT_DATA_VERSION));
+        os.write(reinterpret_cast<const char*>(&version), sizeof(version));
         os.write(reinterpret_cast<const char*>(&_active_sh_degree), sizeof(_active_sh_degree));
         os.write(reinterpret_cast<const char*>(&_max_sh_degree), sizeof(_max_sh_degree));
         os.write(reinterpret_cast<const char*>(&_scene_scale), sizeof(_scene_scale));
@@ -2278,6 +2414,12 @@ namespace lfs::core {
             }
         }
 
+        if (write_spherical_beta) {
+            const int32_t sb_lobes = _sb_lobes;
+            os.write(reinterpret_cast<const char*>(&sb_lobes), sizeof(sb_lobes));
+            os << _sb_params;
+        }
+
         LOG_DEBUG("Serialized SplatData: {} Gaussians, SH {}/{}", size(), _active_sh_degree, _max_sh_degree);
     }
 
@@ -2291,7 +2433,7 @@ namespace lfs::core {
         if (magic != SPLAT_DATA_MAGIC) {
             throw std::runtime_error("Invalid SplatData: wrong magic");
         }
-        if (version != 3 && version != SPLAT_DATA_VERSION) {
+        if (version < 3 || version > SPLAT_DATA_VERSION) {
             throw std::runtime_error("Unsupported SplatData version: " + std::to_string(version));
         }
 
@@ -2377,6 +2519,17 @@ namespace lfs::core {
             }
         }
 
+        int32_t sb_lobes = 0;
+        Tensor sb_params;
+        if (version >= SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA) {
+            serialization_detail::read_exact(is, &sb_lobes, sizeof(sb_lobes), "SplatData Spherical Beta lobes");
+            if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
+                throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
+            if (sb_lobes > 0)
+                serialization_detail::read_serialized_tensor_device_from_span_or_host(
+                    is, sb_params, upload_stream);
+        }
+
         const auto require_shape = [](const Tensor& value,
                                       const DataType dtype,
                                       const std::vector<size_t>& shape,
@@ -2421,6 +2574,13 @@ namespace lfs::core {
             if (!valid_shape)
                 throw std::runtime_error("Invalid SplatData: densification state has incompatible schema");
         }
+        if (sb_lobes > 0) {
+            require_shape(
+                sb_params,
+                DataType::Float32,
+                {n, static_cast<size_t>(sb_lobes * SB_PARAMS_PER_LOBE)},
+                "sb_params");
+        }
         validate_frozen_ranges(loaded_frozen_ranges, n);
         const auto gpu_upload_started =
             std::chrono::steady_clock::now();
@@ -2434,7 +2594,7 @@ namespace lfs::core {
                 if (!source_cuda.is_contiguous()) {
                     source_cuda = source_cuda.contiguous();
                 }
-                if (!tensor_allocator) {
+                if (!tensor_allocator || name == "SplatData.sb_params") {
                     source_cuda.set_name(std::string{name});
                     return source_cuda;
                 }
@@ -2490,6 +2650,10 @@ namespace lfs::core {
         Tensor loaded_scaling = copy_param(std::move(scaling), "SplatData.scaling");
         Tensor loaded_rotation = copy_param(std::move(rotation), "SplatData.rotation");
         Tensor loaded_opacity = copy_param(std::move(opacity), "SplatData.opacity");
+        Tensor loaded_sb_params;
+        if (sb_lobes > 0) {
+            loaded_sb_params = copy_param(std::move(sb_params), "SplatData.sb_params");
+        }
 
         Tensor loaded_shN;
         Tensor uploaded_shN_canon;
@@ -2574,6 +2738,8 @@ namespace lfs::core {
         _rotation = std::move(loaded_rotation);
         _opacity = std::move(loaded_opacity);
         _shN = std::move(loaded_shN);
+        _sb_params = std::move(loaded_sb_params);
+        _sb_lobes = sb_lobes;
         _deleted = std::move(loaded_deleted);
         _deleted_count.store(loaded_deleted_count, std::memory_order_relaxed);
         _densification_info = std::move(loaded_densification);
@@ -2610,7 +2776,7 @@ namespace lfs::core {
         if (magic != SPLAT_DATA_MAGIC) {
             throw std::runtime_error("Invalid SplatData: wrong magic");
         }
-        if (version != 3 && version != SPLAT_DATA_VERSION) {
+        if (version < 3 || version > SPLAT_DATA_VERSION) {
             throw std::runtime_error("Unsupported SplatData version: " + std::to_string(version));
         }
 
@@ -2675,6 +2841,15 @@ namespace lfs::core {
                 if (!is)
                     throw std::runtime_error("Failed to skip SplatData frozen ranges");
             }
+        }
+        if (version >= SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA) {
+            int32_t sb_lobes = 0;
+            serialization_detail::read_exact(
+                is, &sb_lobes, sizeof(sb_lobes), "SplatData Spherical Beta lobes");
+            if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
+                throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
+            if (sb_lobes > 0)
+                serialization_detail::skip_serialized_tensor(is);
         }
 
         const auto skip_ms = std::chrono::duration<double, std::milli>(
@@ -3109,6 +3284,9 @@ namespace lfs::core {
             if (direct_q16) {
                 result.shN_value_bounds() = std::move(shN_bounds_);
                 result.shN_value_bounds().set_name("splat.shN_value_bounds");
+            }
+            if (params.optimization.sb_lobes > 0) {
+                result.init_spherical_beta(params.optimization.sb_lobes, params.optimization.sb_min_beta);
             }
 
             // One-shot pool trim after dataset SfM points finish loading into

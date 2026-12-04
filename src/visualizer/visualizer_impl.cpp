@@ -18,6 +18,7 @@
 #include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
 #include "core/services.hpp"
+#include "core/skybox_shell.hpp"
 #include "gui/error_event_bridge.hpp"
 #include "gui/native_panels.hpp"
 #include "gui/panel_registry.hpp"
@@ -169,7 +170,8 @@ namespace lfs::vis {
 
         [[nodiscard]] std::uint64_t viewInputFingerprint(const Viewport& viewport,
                                                          const SceneManager* scene_manager,
-                                                         const RenderingManager* rendering_manager) {
+                                                         const RenderingManager* rendering_manager,
+                                                         const bool is_training) {
             std::uint64_t hash = 1469598103934665603ULL;
             const auto append = [&hash](const std::uint64_t value) {
                 hash ^= value;
@@ -194,7 +196,13 @@ namespace lfs::vis {
             append(store.selection_generation.get());
             append(store.render_settings_generation.get());
             if (scene_manager) {
-                append(scene_manager->getScene().renderGeneration());
+                // During live training, silent topology syncs advance renderGeneration()
+                // on every refine step; preview cadence is driven by pollTrainingRefresh().
+                // User-initiated scene edits still publish explicit markDirty() events
+                // and advance store.scene_generation.
+                if (!is_training) {
+                    append(scene_manager->getScene().renderGeneration());
+                }
                 append(scene_manager->getScene().selectionGeneration());
                 append(scene_manager->selectionState().generation());
             }
@@ -1137,12 +1145,12 @@ namespace lfs::vis {
             if (!scene_manager_) {
                 return nullptr;
             }
-            const bool ply_comparison =
-                rendering_manager_ && rendering_manager_->isPLYComparisonActive();
+            const bool node_comparison =
+                rendering_manager_ && rendering_manager_->isNodeComparisonActive();
             // Idle viewport-render polling must not concatenate a combined model
             // just to decide whether screen positions exist. Selection tools still
             // go through SelectionService.
-            if (!ply_comparison &&
+            if (!node_comparison &&
                 !hasRenderableGaussians(scene_manager_->getModelForRendering())) {
                 return nullptr;
             }
@@ -3085,7 +3093,7 @@ namespace lfs::vis {
         }
         const FrameDemand frame_demand = collectFrameDemand(viewport_export_locked, store_dirty);
         const std::uint64_t current_view_fingerprint =
-            viewInputFingerprint(viewport_, scene_manager_.get(), rendering_manager_.get());
+            viewInputFingerprint(viewport_, scene_manager_.get(), rendering_manager_.get(), is_training);
         // Reactive state updates can change view inputs without publishing a
         // render event. Reconcile those inputs before planning the frame, while
         // preserving existing surgical invalidations and deliberate deferrals.
@@ -5205,6 +5213,25 @@ namespace lfs::vis {
             if (const auto* model_node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
                 model_node && !model_node->visible) {
                 scene.setNodeVisibility(model_node->id, true);
+            }
+            if ((event.success || event.user_stopped) && trainer_manager_) {
+                if (const auto* trainer = trainer_manager_->getTrainer();
+                    trainer &&
+                    trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                    if (const auto snap = trainer->skybox_snapshot();
+                        snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
+                        if (lfs::core::upsert_skybox_background_node(scene, *snap) != lfs::core::NULL_NODE) {
+                            lfs::core::events::state::SceneChanged{
+                                .mutation_flags = static_cast<std::uint32_t>(
+                                    lfs::core::Scene::MutationType::MODEL_CHANGED)}
+                                .emit();
+                            if (rendering_manager_) {
+                                rendering_manager_->setLearnedSkybox(snap, false);
+                                rendering_manager_->deactivateAutoSkyboxMode();
+                            }
+                        }
+                    }
+                }
             }
         }
 

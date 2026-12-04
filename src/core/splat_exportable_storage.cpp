@@ -156,10 +156,11 @@ namespace lfs::core {
         if (live_or_needed == 0) {
             return max_capacity > 0 ? std::min<std::size_t>(1, max_capacity) : 1;
         }
-        // 1.5× headroom (same growth factor as AdamOptimizer).
+        // 1.25× headroom avoids over-committing large dead tails on dense scenes
+        // while keeping sparse chunk rebinds rare during densification.
         std::size_t grown = live_or_needed;
-        if (live_or_needed <= std::numeric_limits<std::size_t>::max() / 3 * 2) {
-            grown = live_or_needed + live_or_needed / 2;
+        if (live_or_needed <= std::numeric_limits<std::size_t>::max() / 5 * 4) {
+            grown = live_or_needed + live_or_needed / 4;
         }
         grown = std::max(grown, live_or_needed);
         if (max_capacity > 0) {
@@ -499,6 +500,13 @@ namespace lfs::core {
                       std::size_t capacity,
                       DataType dtype,
                       std::string_view name) -> Tensor {
+            if (name == "SplatData.sb_params") {
+                const std::size_t rows = shape.rank() > 0 ? shape[0] : 0;
+                Tensor t = Tensor::zeros_direct(
+                    std::move(shape), std::max(capacity, rows), Device::CUDA, dtype);
+                t.set_name(std::string{name});
+                return t;
+            }
             const Region region = region_from_name(name);
             return make_exportable_view(ctrl,
                                         region,
@@ -666,6 +674,29 @@ namespace lfs::core {
             Tensor deleted = model.has_deleted_mask() ? model.deleted() : Tensor{};
             Tensor densification_info = model._densification_info;
             Tensor max_screen_share = model._max_screen_share;
+            const int sb_lobes = model.get_sb_lobes();
+            Tensor sb_params;
+            if (model.has_spherical_beta()) {
+                Tensor src_sb = model.sb_params_raw();
+                if (src_sb.device() != Device::CUDA) {
+                    src_sb = src_sb.cuda();
+                }
+                if (!src_sb.is_contiguous()) {
+                    src_sb = src_sb.contiguous();
+                }
+                const std::size_t target_sb_cap = std::max<std::size_t>(
+                    capacity_, src_sb.shape().rank() > 0 ? src_sb.shape()[0] : 0);
+                if (src_sb.capacity() >= target_sb_cap) {
+                    sb_params = std::move(src_sb);
+                } else {
+                    sb_params = Tensor::zeros_direct(
+                        src_sb.shape(), target_sb_cap, Device::CUDA, src_sb.dtype());
+                    sb_params.set_name("SplatData.sb_params");
+                    if (src_sb.numel() > 0) {
+                        sb_params.copy_from(src_sb);
+                    }
+                }
+            }
             // Preserve layout generation across the SplatData rebuild so
             // ensure_param_capacity's layout_changed signal stays monotonic.
             const std::uint64_t layout_gen = model.param_layout_generation();
@@ -801,6 +832,9 @@ namespace lfs::core {
             }
             if (max_screen_share.is_valid()) {
                 rebound._max_screen_share = std::move(max_screen_share);
+            }
+            if (sb_lobes > 0 && sb_params.is_valid()) {
+                rebound.set_sb_params(std::move(sb_params), sb_lobes);
             }
             rebound.set_frozen_ranges(std::move(frozen_ranges));
             rebound.set_tensor_allocator(allocator);

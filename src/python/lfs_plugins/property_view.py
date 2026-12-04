@@ -94,6 +94,7 @@ NUMBER_PROPS = (
 
 BOOL_PROPS = (
     "keep_all_checkpoints",
+    "session_colors",
     "use_exposure_correction",
     "use_bilateral_grid",
     "invert_masks",
@@ -393,7 +394,7 @@ SECTIONS = (
     SectionSpec("losses", "training.section.losses", LOSS_RUNS),
     SectionSpec("init", "training.section.initialization", INIT_RUNS),
     SectionSpec("evaluation", "training.section.evaluation", EVALUATION_RUNS),
-    SectionSpec("save_steps", "training_panel.save_eval_steps", (_run("save_retention", "keep_all_checkpoints"),)),
+    SectionSpec("save_steps", "training_panel.save_eval_steps", (_run("save_retention", "keep_all_checkpoints", "session_colors"),)),
     SectionSpec(
         "advanced_registry",
         "training.section.advanced_registry",
@@ -426,7 +427,7 @@ _ENUM_OPTION_TOOLTIP_KEYS = {
     ("bg_mode", 1): "training.tooltip.opt.bg_mode.modulation",
     ("bg_mode", 2): "training.tooltip.opt.bg_mode.image",
     ("bg_mode", 3): "training.tooltip.opt.bg_mode.random",
-    ("bg_mode", 4): "training.tooltip.opt.bg_mode.sky_sh",
+    ("bg_mode", 4): "training.tooltip.opt.bg_mode.skybox",
 }
 
 _INT_INPUT_RE = re.compile(r"^\s*[+-]?\d[\d,]*\s*$")

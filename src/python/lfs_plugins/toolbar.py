@@ -813,7 +813,7 @@ class _GizmoToolbarController:
                 "",
                 _icon_src("settings"),
                 tooltip_key="toolbar.crop_roi_settings",
-                tooltip_text="Crop ROI Settings",
+                tooltip_text="ROI Settings",
                 selected=bool(settings_open),
             )
         ]
@@ -861,7 +861,7 @@ class _GizmoToolbarController:
                                tooltip_key="align.clear", tooltip_text="Clear", enabled=True, separator_before=True),
             ]
             controls = (
-                ("swap", "align.swap_roles" if can_swap else "align.swap_unavailable", "Swap roles", "",
+                ("swap", "align.swap_roles" if can_swap else "align.swap_unavailable", "Swap the fixed and moving models", "",
                  "⇄", False, can_swap),
                 ("delete", "align.delete_pair", "Delete selected pair", "scene/trash", "", False, can_delete),
                 cancel,
@@ -1699,7 +1699,7 @@ class _ViewportToolbarController:
             model.bind_record_list(field)
         model.bind_func(
             "label_crop_roi_settings",
-            lambda: _ui_label("toolbar.crop_roi_settings", "Crop ROI Settings"),
+            lambda: _ui_label("toolbar.crop_roi_settings", "ROI Settings"),
         )
         model.bind_func(
             "label_cropbox_lr_scale",

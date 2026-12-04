@@ -63,15 +63,18 @@ namespace lfs::training {
         } else if (_blend_peak.is_valid() && _blend_peak.numel() != n) {
             flush_blend_peak_scale();
         }
+        const auto device = _splat_data->means().device();
+        const size_t capacity = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         for (auto* row : {&_blend_peak, &_step_blend_peak, &_renders}) {
             // GUT still needs the current view's visibility for shape regularization after refinement.
             const bool track_step = row == &_step_blend_peak && _params && _params->gut;
             if (!track_history && !track_step) {
                 *row = Tensor();
             } else if (!row->is_valid() || row->ndim() != 1 || row->numel() > n) {
-                *row = zero_splat_vector(n, _splat_data->means().device());
-            } else if (const size_t rows = row->numel(); rows < n) {
-                *row = Tensor::cat(std::vector<Tensor>{*row, zero_splat_vector(n - rows, row->device())}, 0);
+                *row = device == Device::CUDA ? Tensor::zeros_direct({n}, capacity, device)
+                                              : zero_splat_vector(n, device);
+            } else if (row->numel() < n) {
+                extend_splat_vector_with_zeros(*row, n, capacity);
             }
         }
     }
@@ -152,14 +155,9 @@ namespace lfs::training {
         if (marked == 0) {
             return 0;
         }
-        const float err_weight = (_vcp_protect_active && _rank_err_norm.is_valid() &&
-                                  _rank_err_norm.numel() == n)
-                                         ? std::clamp(_params->mrnf_vcp_retire_weight, 0.0f, 1.0f)
-                                         : 0.0f;
-        const float* err_norm = err_weight > 0.0f ? _rank_err_norm.ptr<float>() : nullptr;
         Tensor key = Tensor::empty({n}, Device::CUDA, DataType::Float32);
         mrnf_strategy::launch_mrnf_retire_key(_blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
-                                              MRNF_RETIRE_DEAD_PEAK, err_norm, err_weight, n, key.ptr<float>());
+                                              MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>());
         Tensor rows = Tensor::empty({marked}, Device::CUDA, DataType::Int64);
         mrnf_strategy::launch_lowest_eligible_rows(key.ptr<float>(), eligible.ptr<bool>(), n, marked,
                                                    rows.ptr<int64_t>());

@@ -354,6 +354,10 @@ namespace lfs::training {
                         *_splat_data, dead_indices.slice(0, first, first + count), rows);
                 }
             }
+            if (_splat_data->has_spherical_beta()) {
+                auto& sb = _splat_data->sb_params();
+                sb.index_put_(dead_indices, sb.index_select(0, sampled_idxs).contiguous());
+            }
         }
 
         // Update optimizer states for all parameters
@@ -365,6 +369,9 @@ namespace lfs::training {
             update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Scaling);
             update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Rotation);
             update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Opacity);
+            if (_splat_data->has_spherical_beta()) {
+                update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::SbParams);
+            }
         }
 
         if (_splat_data->has_deleted_mask()) {
@@ -377,12 +384,16 @@ namespace lfs::training {
     void MCMC::append_relocated_copies(const lfs::core::Tensor& sampled_idxs, const lfs::core::Tensor& ratios) {
         LOG_TIMER("add_new_append_gather");
         const auto first_copy = static_cast<int64_t>(_splat_data->size());
+        const bool has_sb = _splat_data->has_spherical_beta();
         _optimizer->add_new_params_gather(ParamType::Means, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::Sh0, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::ShN, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::Rotation, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::Opacity, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::Scaling, sampled_idxs);
+        if (has_sb) {
+            _optimizer->add_new_params_gather(ParamType::SbParams, sampled_idxs);
+        }
         // Split each source's opacity and scale over it and its new copies.
         mcmc::launch_relocate_copies(
             sampled_idxs.ptr<int64_t>(),
@@ -588,7 +599,7 @@ namespace lfs::training {
 
         // Refine Gaussians
         if (is_refining(iter)) {
-            const RefineVramWindow vram_window(*_splat_data);
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
             if (_splat_data->_max_screen_share.is_valid() &&
                 _splat_data->_max_screen_share.numel() > 0) {
                 LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
@@ -720,6 +731,9 @@ namespace lfs::training {
         zero_optimizer_state(*_optimizer, ParamType::Scaling, prune_indices);
         zero_optimizer_state(*_optimizer, ParamType::Rotation, prune_indices);
         zero_optimizer_state(*_optimizer, ParamType::Opacity, prune_indices);
+        if (_splat_data->has_spherical_beta()) {
+            zero_optimizer_state(*_optimizer, ParamType::SbParams, prune_indices);
+        }
 
         if (_error_score_max.is_valid() &&
             _error_score_max.ndim() == 1 &&

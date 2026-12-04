@@ -42,9 +42,13 @@ namespace lfs::training {
             // Adam allocates gradients lazily. Empty views still need a zero
             // gradient for every resident parameter so momentum and age advance.
             for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
-                                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
-                if (type != ParamType::ShN || model.max_sh_coeffs_rest() > 0)
-                    (void)optimizer->get_grad(type);
+                                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
+                                    ParamType::SbParams}) {
+                if (type == ParamType::ShN && model.max_sh_coeffs_rest() == 0)
+                    continue;
+                if (type == ParamType::SbParams && !model.has_spherical_beta())
+                    continue;
+                (void)optimizer->get_grad(type);
             }
             apply_frozen_ranges_to_optimizer(model, *optimizer, 0.0f);
             return optimizer;
@@ -128,6 +132,7 @@ namespace lfs::training {
         opt.normal_loss_weight = 0.0f;
         opt.normal_consistency_weight = 0.0f;
         opt.normal_flatten_weight = 0.0f;
+        opt.depth_coherence_reg = 0.0f;
         opt.ppisp_use_controller = false;
         opt.ppisp_freeze_gaussians_on_distill = false;
         return opt;
@@ -256,6 +261,8 @@ namespace lfs::training {
                 handle_control_requests(completed_iteration, stop_token);
                 while (is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     consume_popspa_project_snapshot(completed_iteration);
+                    // Paused, the step's end, where its save hooks run, is not reached.
+                    run_save_hooks();
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     handle_control_requests(completed_iteration, stop_token);
                 }
@@ -273,8 +280,8 @@ namespace lfs::training {
                         image_bg = get_background_image_for_camera(cam->image_width(), cam->image_height());
                     else if (params_.optimization.bg_mode == core::param::BackgroundMode::Random)
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
-                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::SkySH)
-                        image_bg = get_sky_background_for_camera(*cam);
+                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Skybox)
+                        image_bg = get_skybox_background_for_camera(*cam, background_step, nullptr);
                     if (params_.optimization.gut) {
                         auto rendered = gsplat_rasterize_forward(*cam, model, bg, 0, 0, 0, 0,
                                                                  1.0f, params_.optimization.mip_filter, GsplatRenderMode::RGB, true, image_bg);

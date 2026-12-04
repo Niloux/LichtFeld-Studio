@@ -2885,7 +2885,7 @@ namespace {
             rotations, Tensor::full({2}, opacity_logit, Device::CUDA), 1.f);
     }
 
-    double depth_distortion_value(const RenderOutput& output) {
+    double depth_distortion_value(const RenderOutput& output, const std::vector<double>* fixed_denom = nullptr) {
         const auto s1 = output.depth.cpu().contiguous();
         const auto s2 = output.depth_sq.cpu().contiguous();
         const auto alpha = output.alpha.cpu().contiguous();
@@ -2902,10 +2902,10 @@ namespace {
             if (e <= lfs::training::kernels::kDepthDistortionMinExpectedDepth)
                 continue;
             const double s2v = s2.ptr<float>()[i];
-            const double r2 = (e >= floor_d)
-                                  ? std::max(s2v * a / (s1v * s1v) - 1.0, 0.0)
-                                  : std::max(s2v / a - e * e, 0.0) / (floor_d * floor_d);
-            if (r2 > 0.0) {
+            const double denom = fixed_denom ? (*fixed_denom)[i] : std::max(e, floor_d);
+            const double var = std::max(s2v / a - e * e, 0.0);
+            const double r2 = var / (denom * denom);
+            if (r2 > 1.0e-6) {
                 const double rho = std::sqrt(r2 + eps2);
                 sum += tau * std::log(1.0 + rho / tau);
             }
@@ -2943,24 +2943,35 @@ TEST_F(GsplatRasterizerTest, DepthDistortionGradientsMatchFiniteDifferences) {
     constexpr float near_depth = 3.f;
     constexpr float far_depth = 3.06f;
 
-    const auto value_at = [&](const float a, const float b, const float logit) {
-        auto model = make_stacked_splats(a, b, logit);
-        auto r = gsplat_rasterize_forward(camera, *model, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
-        EXPECT_TRUE(r.has_value());
-        AdamConfig config;
-        config.initial_capacity = 2;
-        AdamOptimizer optimizer(*model, config);
-        optimizer.allocate_gradients(2);
-        gsplat_rasterize_backward(r->second, Tensor::zeros_like(r->first.image), Tensor::zeros_like(r->first.alpha), *model, optimizer);
-        return depth_distortion_value(r->first);
-    };
-
     auto splat = make_stacked_splats(near_depth, far_depth);
     auto r = gsplat_rasterize_forward(camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
     ASSERT_TRUE(r.has_value()) << r.error();
     auto depth = r->first.depth.squeeze(0).contiguous();
     auto depth_sq = r->first.depth_sq.squeeze(0).contiguous();
     auto alpha = r->first.alpha.squeeze(0).contiguous();
+    std::vector<double> base_denom(alpha.numel(), double(lfs::training::kernels::kDepthDistortionDepthFloor));
+    {
+        const auto s1_h = depth.cpu();
+        const auto a_h = alpha.cpu();
+        const double floor_d = double(lfs::training::kernels::kDepthDistortionDepthFloor);
+        for (size_t i = 0; i < alpha.numel(); ++i) {
+            const double a = a_h.ptr<float>()[i];
+            const double s1v = s1_h.ptr<float>()[i];
+            if (a > 0.0 && s1v > 0.0)
+                base_denom[i] = std::max(s1v / a, floor_d);
+        }
+    }
+    const auto value_at = [&](const float a, const float b, const float logit) {
+        auto model = make_stacked_splats(a, b, logit);
+        auto out = gsplat_rasterize_forward(camera, *model, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+        EXPECT_TRUE(out.has_value());
+        AdamConfig config;
+        config.initial_capacity = 2;
+        AdamOptimizer optimizer(*model, config);
+        optimizer.allocate_gradients(2);
+        gsplat_rasterize_backward(out->second, Tensor::zeros_like(out->first.image), Tensor::zeros_like(out->first.alpha), *model, optimizer);
+        return depth_distortion_value(out->first, &base_denom);
+    };
     auto grad_depth = Tensor::zeros(depth.shape(), Device::CUDA);
     auto grad_alpha = Tensor::zeros(depth.shape(), Device::CUDA);
     auto grad_depth_sq = Tensor::empty(depth.shape(), Device::CUDA);
@@ -2991,6 +3002,42 @@ TEST_F(GsplatRasterizerTest, DepthDistortionGradientsMatchFiniteDifferences) {
     const double opacity_numeric = (value_at(near_depth, far_depth, 1.f + logit_step) - value_at(near_depth, far_depth, 1.f - logit_step)) / (2.0 * logit_step);
     const double opacity_sum = opacity_grad.ptr<float>()[0] + opacity_grad.ptr<float>()[1];
     EXPECT_NEAR(opacity_sum, opacity_numeric, 0.15 * std::abs(opacity_numeric) + 1e-5);
+}
+
+TEST_F(GsplatRasterizerTest, DepthDistortionHasZeroNetDepthDriftAndSymmetricOpacity) {
+    using lfs::training::kernels::launch_depth_distortion_loss;
+    auto camera = make_camera(96, 64);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    auto splat = make_stacked_splats(3.0f, 3.6f, 0.2f);
+    auto r = gsplat_rasterize_forward(camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+    ASSERT_TRUE(r.has_value()) << r.error();
+
+    auto depth = r->first.depth.squeeze(0).contiguous();
+    auto depth_sq = r->first.depth_sq.squeeze(0).contiguous();
+    auto alpha = r->first.alpha.squeeze(0).contiguous();
+    auto grad_depth = Tensor::zeros(depth.shape(), Device::CUDA);
+    auto grad_alpha = Tensor::zeros(depth.shape(), Device::CUDA);
+    auto grad_depth_sq = Tensor::empty(depth.shape(), Device::CUDA);
+    launch_depth_distortion_loss(depth.ptr<float>(), depth_sq.ptr<float>(), alpha.ptr<float>(), grad_depth.ptr<float>(),
+                                 grad_depth_sq.ptr<float>(), grad_alpha.ptr<float>(), 96, 64, 1.f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    AdamConfig config;
+    config.initial_capacity = 2;
+    AdamOptimizer optimizer(*splat, config);
+    optimizer.allocate_gradients(2);
+    gsplat_rasterize_backward(r->second, Tensor::zeros_like(r->first.image), grad_alpha, *splat, optimizer, {}, {}, {},
+                              grad_depth, {}, 0.f, {}, {}, grad_depth_sq);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto means_grad = optimizer.get_grad(ParamType::Means).cpu().contiguous();
+    const auto opacity_grad = optimizer.get_grad(ParamType::Opacity).cpu().contiguous();
+
+    EXPECT_LT(means_grad.ptr<float>()[2], 0.f);
+    EXPECT_GT(means_grad.ptr<float>()[5], 0.f);
+    EXPECT_NEAR(means_grad.ptr<float>()[2] + means_grad.ptr<float>()[5], 0.f,
+                0.05f * std::abs(means_grad.ptr<float>()[2]) + 1e-6f);
+    EXPECT_LT(opacity_grad.ptr<float>()[0], 0.f) << "dominant front layer must preserve opacity";
+    EXPECT_GT(opacity_grad.ptr<float>()[1], 0.f) << "subordinate back layer must be suppressed";
 }
 
 TEST_F(GsplatRasterizerTest, DepthDistortionSkipsDepthEdgesAndThinAlpha) {
@@ -3232,15 +3279,30 @@ TEST_F(GsplatRasterizerTest, MetricDepthLossDeadbandHuberAndEdges) {
     EXPECT_FLOAT_EQ(gd_h[5 * W + 9], 0.f) << "depth edge pixel x=9 must not be pulled";
     EXPECT_FLOAT_EQ(gm_h[5 * W + 9], 0.f) << "depth edge pixel x=9 must not be pulled on median";
 
-    // 3) Free-space map: 5x5 local min masks border [0,1] and drops near step; interior gets 3.0 - max(0.06, 0.04*3)=2.88 m.
+    // 3) Free-space map: 5x5 local min masks border [0,1] and drops near step; interior gets 3.0 - max(0.10, 0.06*3)=2.82 m.
     auto fs_lim = Tensor::empty({H, W}, Device::CUDA);
     auto fs_w = Tensor::empty({H, W}, Device::CUDA);
     launch_build_free_space_map(target.ptr<float>(), W, H, 10.f, 0.f, 1.f, fs_lim.ptr<float>(), fs_w.ptr<float>());
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto lim_h = fs_lim.cpu().to_vector();
     EXPECT_FLOAT_EQ(lim_h[0], 0.f);
-    EXPECT_NEAR(lim_h[5 * W + 5], 2.88f, 1e-4f);
-    EXPECT_NEAR(lim_h[5 * W + 12], 4.80f, 1e-4f);
+    EXPECT_NEAR(lim_h[5 * W + 5], 2.82f, 1e-4f);
+    EXPECT_NEAR(lim_h[5 * W + 12], 4.70f, 1e-4f);
+
+    // 4) Free-space map clamped by rendered median_depth so closer solid surfaces are not eroded.
+    std::vector<float> med_fs_h(W * H, 0.0f);
+    med_fs_h[5 * W + 5] = 2.5f;  // closer solid surface (< 3.0 m prior)
+    med_fs_h[5 * W + 12] = 0.0f; // pure haze (no median surface)
+    med_fs_h[6 * W + 5] = 3.8f;  // farther than 3.0 m prior
+    auto med_fs = Tensor::from_vector(med_fs_h, {H, W}, Device::CUDA);
+    launch_build_free_space_map(
+        target.ptr<float>(), W, H, 10.f, 0.f, 1.f,
+        fs_lim.ptr<float>(), fs_w.ptr<float>(), nullptr, nullptr, nullptr, med_fs.ptr<float>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto lim_clamped_h = fs_lim.cpu().to_vector();
+    EXPECT_NEAR(lim_clamped_h[5 * W + 5], 2.35f, 1e-4f);
+    EXPECT_NEAR(lim_clamped_h[5 * W + 12], 4.70f, 1e-4f);
+    EXPECT_NEAR(lim_clamped_h[6 * W + 5], 2.82f, 1e-4f);
 }
 
 TEST_F(GsplatRasterizerTest, ExpectedRadialDepthBehindCameraHasCorrectGradients) {

@@ -63,6 +63,9 @@ class MRNFStrategyTest_ZeroVisibilityProducesNoGrowth_Test;
 class MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
 class MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
 class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
+class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
+class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
@@ -112,6 +115,9 @@ namespace lfs::training {
 
         void serialize(std::ostream& os) const override;
         void deserialize(std::istream& is) override;
+        [[nodiscard]] bool has_trailing_state() const override { return true; }
+        void serialize_trailing_state(std::ostream& os) const override;
+        void deserialize_trailing_state(std::istream& is) override;
         bool has_checkpoint_runtime_state() const noexcept override { return static_cast<bool>(_optimizer); }
         bool can_adopt_checkpoint_state(const IStrategy& loaded) const noexcept override;
         void adopt_checkpoint_state(IStrategy& loaded) noexcept override;
@@ -180,6 +186,9 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
         friend class ::MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
         friend class ::MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+        friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+        friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
+        friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
@@ -189,8 +198,6 @@ namespace lfs::training {
         // Growth at the cap (mrnf_growth.cpp).
         void fold_step_error(int iter);
         void average_refine_error_over_views();
-        // Window error per splat in [0, 1], 0.5 for rows the window did not see (VCP signal).
-        [[nodiscard]] lfs::core::Tensor compute_vcp_error_norm();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
         void fold_need_into_refine_weights();
@@ -212,6 +219,9 @@ namespace lfs::training {
         [[nodiscard]] bool peak_rows_on() const;
         // Sizes the peak rows to the model (new rows zero), or drops them without peak rows.
         void ensure_peak_rows();
+        // The retire start and the peak rows: version 4 sections end with them, the trailing state holds them since.
+        void write_peak_state(std::ostream& os) const;
+        void read_peak_state(std::istream& is);
         void flush_blend_peak_scale();
         void fold_blend_peak();
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
@@ -222,6 +232,8 @@ namespace lfs::training {
         size_t mark_retirees(int iter, lfs::core::Tensor& prune_mask);
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
         [[nodiscard]] lfs::core::Tensor covered_factor() const;
+        [[nodiscard]] lfs::core::Tensor build_prune_mask(int iter);
+        void prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {
@@ -286,7 +298,8 @@ namespace lfs::training {
             const lfs::core::Tensor& child_raw_opacities,
             size_t append_start,
             size_t K,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* child_sb = nullptr);
         void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
@@ -301,7 +314,8 @@ namespace lfs::training {
             const lfs::core::Tensor& shN,
             const lfs::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* sb_params = nullptr);
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 
         std::unique_ptr<AdamOptimizer> _optimizer;
@@ -314,8 +328,6 @@ namespace lfs::training {
         lfs::core::Tensor _rendered_count;
         // Window error per splat: the compressed sum over views, the view mean from the start of refine().
         lfs::core::Tensor _refine_weight_max;
-        // Per-refine VCP signal, recomputed from the window before retire and growth exchange.
-        lfs::core::Tensor _rank_err_norm;
         lfs::core::Tensor _precomputed_edge_scores;
         bool _edge_precompute_valid = false;
         lfs::core::Tensor _edge_score_sum;
@@ -352,7 +364,6 @@ namespace lfs::training {
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise
         int _retire_first_iter = -1;                                            // first refine at the cap
         size_t _last_retired = 0;                                               // retirees of the current refine
-        bool _vcp_protect_active = false;                                       // VCP protect past the second half
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
 
         DensifyNScratch _densify_n_scratch;

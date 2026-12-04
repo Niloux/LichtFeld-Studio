@@ -185,8 +185,10 @@ namespace lfs::training::kernels {
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr);
 
-    // Builds conservative per-pixel empty-air depth limit (5x5 local min minus max(8cm, 5%*d))
-    // and suppression weight, masking out any pixel whose 5x5 neighborhood touches invalid target.
+    // Builds conservative per-pixel empty-air depth limit (5x5 local min minus max(10cm, 6%*d),
+    // clamped by optional rendered median_depth so solid surfaces closer than a deep-biased prior
+    // are never eroded) and suppression weight, masking out any pixel whose 5x5 neighborhood
+    // touches invalid target.
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -198,6 +200,7 @@ namespace lfs::training::kernels {
         float* free_space_weight_out,
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
-        const DepthRayGrid* ray_grid = nullptr);
+        const DepthRayGrid* ray_grid = nullptr,
+        const float* median_depth = nullptr);
 
 } // namespace lfs::training::kernels

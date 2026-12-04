@@ -781,6 +781,10 @@ class Scene:
     def selection_mask(self) -> lichtfeld.Tensor | None:
         """Current selection mask tensor [N] uint8 (None if no selection)"""
 
+    @property
+    def visible_selection_mask(self) -> lichtfeld.Tensor | None:
+        """Selection mask in combined_model() row order (None if unavailable)"""
+
     def set_selection(self, indices: Sequence[int]) -> None:
         """Set selection from index tensor"""
 
@@ -888,6 +892,9 @@ class Scene:
 
     def apply_deleted(self) -> int:
         """Permanently remove soft-deleted Gaussians from all nodes"""
+
+    def refresh_sidecars(self) -> int:
+        """Rescan dataset mask folders and return the number bound"""
 
     def invalidate_cache(self) -> None:
         """Invalidate the combined model cache"""

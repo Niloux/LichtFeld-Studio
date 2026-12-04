@@ -40,7 +40,8 @@ namespace lfs::training {
             {ParamType::ShN, "shN"},
             {ParamType::Scaling, "scaling"},
             {ParamType::Rotation, "rotation"},
-            {ParamType::Opacity, "opacity"}};
+            {ParamType::Opacity, "opacity"},
+            {ParamType::SbParams, "sb_params"}};
 
         if (params_to_update_.empty()) {
             // Default behavior (MCMC): Update ONLY global LR (means uses this)
@@ -109,7 +110,8 @@ namespace lfs::training {
             {ParamType::ShN, "shN"},
             {ParamType::Scaling, "scaling"},
             {ParamType::Rotation, "rotation"},
-            {ParamType::Opacity, "opacity"}};
+            {ParamType::Opacity, "opacity"},
+            {ParamType::SbParams, "sb_params"}};
 
         if (params_to_update_.empty()) {
             // Default behavior: Update ONLY global LR

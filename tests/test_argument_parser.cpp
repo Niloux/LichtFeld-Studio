@@ -2302,6 +2302,80 @@ TEST(ArgumentParserTest, TrainingParsesBackgroundModeModulation) {
     EXPECT_TRUE((*parsed)->optimization.bg_modulation);
 }
 
+TEST(ArgumentParserTest, TrainingParsesBackgroundModeSkybox) {
+    const auto data_path = make_test_path("lfs_arg_parser_bg_mode_skybox_data");
+    const auto output_path = make_test_path("lfs_arg_parser_bg_mode_skybox_output");
+
+    const char* argv[] = {
+        "LichtFeld-Studio",
+        "--headless",
+        "--data-path",
+        data_path.c_str(),
+        "--output-path",
+        output_path.c_str(),
+        "--bg-mode",
+        "skybox"};
+
+    auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+
+    EXPECT_EQ((*parsed)->optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
+    EXPECT_FALSE((*parsed)->optimization.bg_modulation);
+    EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skybox"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, TrainingDepthCoherenceRegDefaultOverrideAndValidation) {
+    const auto data_path = make_test_path("lfs_arg_parser_depth_coh_data");
+    const auto output_path = make_test_path("lfs_arg_parser_depth_coh_output");
+
+    // MRNF default is 0.05
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--strategy", "mrnf"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.depth_coherence_reg, 0.05f);
+        EXPECT_FLOAT_EQ((*parsed)->optimization.vis_opacity_entropy_reg, 0.9f);
+        EXPECT_FLOAT_EQ((*parsed)->optimization.sky_nullspace_reg, 0.025f);
+    }
+    // Explicit 0 disables
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--strategy", "mrnf",
+            "--depth-coherence-reg", "0"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.depth_coherence_reg, 0.0f);
+    }
+    // Non-MRNF default stays 0
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--strategy", "mcmc"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.depth_coherence_reg, 0.0f);
+    }
+    // Negative rejected
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(),
+            "--depth-coherence-reg", "-0.01"};
+        auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed.has_value());
+    }
+}
+
 TEST(ArgumentParserTest, TrainingRejectsFloatBackgroundColor) {
     const auto data_path = make_test_path("lfs_arg_parser_bg_color_data");
     const auto output_path = make_test_path("lfs_arg_parser_bg_color_output");
@@ -3627,4 +3701,19 @@ TEST(ArgumentParserTest, ConfigCropboxLoadsAndRoundTripsAndCliOverrides) {
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(ArgumentParserTest, SessionColorsIsOffByDefaultAndTurnsOn) {
+    const auto data = make_test_path("session_colors_args");
+    const char* plain[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str()};
+    auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(plain)), plain);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_FALSE((*parsed)->optimization.session_colors);
+    EXPECT_FALSE((*parsed)->overrides.has_optimization_key("session_colors"));
+
+    const char* on[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str(), "--session-colors"};
+    parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(on)), on);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_TRUE((*parsed)->optimization.session_colors);
+    EXPECT_TRUE((*parsed)->overrides.has_optimization_key("session_colors"));
 }

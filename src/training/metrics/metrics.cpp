@@ -4,6 +4,7 @@
 
 #include "metrics.hpp"
 #include "../kernels/depth_loss.hpp"
+#include "../components/corner_wedges.hpp"
 #include "../kernels/normal_loss.hpp"
 #include "../noise_infill.hpp"
 #include "../rasterization/fast_rasterizer.hpp"
@@ -999,6 +1000,21 @@ namespace lfs::training {
                 }
             }
 
+            const auto corner_wedges =
+                camera.has_alpha() ? std::optional<CornerWedges>{}
+                                   : find_corner_wedges(inputs.gt_image, kResampledPhotoReach);
+            if (corner_wedges) {
+                const auto outside_wedges = corner_wedge_weight(*corner_wedges, 0, 0, corner_wedges->width,
+                                                                corner_wedges->height);
+                const auto without_wedges = [&outside_wedges](const lfs::core::Tensor& mask) {
+                    const auto kept = mask.is_valid() ? mask.to(lfs::core::DataType::Float32) * outside_wedges
+                                                      : outside_wedges;
+                    return kept.gt(0.5f).to(lfs::core::DataType::UInt8).contiguous();
+                };
+                validity_mask = without_wedges(validity_mask);
+                metric_mask = without_wedges(metric_mask);
+            }
+
             if (const auto range = lfs::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
                 if (!rendered->output.depth.is_valid() || !rendered->output.alpha.is_valid())
                     return evaluation_error("a depth evaluation mask needs rendered depth and alpha",
@@ -1152,9 +1168,9 @@ namespace lfs::training {
                 .metric_mask = std::move(metric_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
-                .validity_mask_applied = warp_to_distorted,
+                .validity_mask_applied = warp_to_distorted || corner_wedges.has_value(),
                 .erode_ssim_mask = warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
-                                   mask_splat != nullptr ||
+                                   mask_splat != nullptr || corner_wedges.has_value() ||
                                    lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask),
                 .user_mask_applied = user_mask_applied,
                 .rolling_shutter_active = rolling_shutter_active};
@@ -1640,20 +1656,23 @@ namespace lfs::training {
         const size_t noise_rows = noise_infill_rows(splatData);
         EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size() - noise_rows)};
         lfs::core::SplatData* rendered = &splatData_mutable;
-        source.render = [&](lfs::core::Camera&, lfs::core::Camera& render_camera, const float dilation_scale)
+        bool enable_sb = true;
+        source.render = [&](lfs::core::Camera& reference, lfs::core::Camera& render_camera, const float dilation_scale)
             -> lfs::Result<EvaluationRenderResult> {
             try {
+                const lfs::core::Tensor bg_image =
+                    background_image_ ? background_image_(reference, render_camera) : lfs::core::Tensor{};
                 RenderOutput output;
                 if (_params.optimization.gut) {
                     output = gsplat_rasterize(
                         render_camera, *rendered, background,
                         1.0f, _params.optimization.mip_filter,
                         render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
-                        true);
+                        true, enable_sb, bg_image);
                 } else {
                     output = fast_rasterize(
                         render_camera, *rendered, background,
-                        _params.optimization.mip_filter, {}, render_normal,
+                        _params.optimization.mip_filter, bg_image, render_normal,
                         dilation_scale);
                 }
                 auto raw_image = output.image;
@@ -1685,6 +1704,29 @@ namespace lfs::training {
             }
         }
         auto metrics = evaluate_views(iteration, val_dataset, source, background, image_loader, surface_view_boundary);
+        if (!metrics.cancelled && _params.optimization.gut && splatData.has_spherical_beta() &&
+            _params.optimization.sb_strip_on_export) {
+            try {
+                enable_sb = false;
+                auto diffuse_source = source;
+                diffuse_source.report_scores = false;
+                diffuse_source.image_dir = _params.dataset.output_path / std::format("eval_step_{}_diffuse", iteration);
+                diffuse_source.image_labels[1] = "Render (Diffuse SH0)";
+                auto diffuse = evaluate_views(
+                    iteration, val_dataset, diffuse_source, background, image_loader, surface_view_boundary);
+                enable_sb = true;
+                if (!diffuse.cancelled) {
+                    LOG_INFO("[Eval Diffuse] Step {}: PSNR={:.4f}, SSIM={:.4f}{}",
+                             iteration, diffuse.psnr, diffuse.ssim,
+                             diffuse.lpips ? std::format(", LPIPS={:.4f}", *diffuse.lpips) : "");
+                    if (_params.optimization.session_colors)
+                        metrics.diffuse_export_views = std::move(diffuse.views);
+                }
+            } catch (const std::exception& e) {
+                enable_sb = true;
+                LOG_WARN("Eval: diffuse pass failed: {}", e.what());
+            }
+        }
         hidden_noise.reset();
         if (!_params.optimization.eval_green_infill || metrics.cancelled)
             return metrics;

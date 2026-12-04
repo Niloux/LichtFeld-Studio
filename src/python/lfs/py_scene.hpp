@@ -616,6 +616,7 @@ namespace lfs::python {
 
         // Selection (auto-invalidate + redraw for UI update)
         std::optional<PyTensor> selection_mask() const;
+        std::optional<PyTensor> visible_selection_mask() const;
         void set_selection(const std::vector<size_t>& indices);
         void set_selection_mask(const PyTensor& mask);
         void preview_selection_mask(const PyTensor& mask);
@@ -662,6 +663,7 @@ namespace lfs::python {
 
         // Operations
         size_t apply_deleted() { return scene_->applyDeleted(); }
+        size_t refresh_sidecars();
         void invalidate_cache() { scene_->invalidateCache(); }
         void notify_changed() { scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED); }
         std::string duplicate_node(const std::string& name);

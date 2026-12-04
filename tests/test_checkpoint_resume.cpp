@@ -18,6 +18,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -35,6 +36,7 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/event_bridge/control_boundary.hpp"
+#include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -57,6 +59,7 @@
 #include "lfs/training/sh_value_storage.hpp"
 #include "licht_test_support.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/components/popspa_controller.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
@@ -500,6 +503,33 @@ namespace {
             file.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
         file.flush();
         return file.good();
+    }
+
+    TEST(TrainerRetrySemantics, MrnfRecoveryReserveBelongsToTheAffectedTrainer) {
+        using namespace lfs;
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        params.optimization.max_cap = 16;
+        params.optimization.sh_degree = 0;
+        core::Scene scene, other_scene;
+        for (auto* target : {&scene, &other_scene}) {
+            add_checkpoint_test_camera(*target);
+            target->setTrainingModelNode(target->addSplat("Model", make_checkpoint_test_splat(3, core::Device::CUDA)));
+        }
+        training::Trainer first(scene), second(other_scene);
+        ASSERT_TRUE(first.initialize(params));
+        auto& first_optimizer = first.get_strategy_mutable().get_optimizer();
+        const auto error = make_retry_test_error(ErrorCode::ResourceExhausted);
+        ASSERT_TRUE(training::TrainerRetryTestAccess::recover_with_sync_status(first, error, cudaSuccess));
+        const auto reserve = first_optimizer.vram_growth_reserve();
+        ASSERT_GT(reserve, 0u);
+        ASSERT_TRUE(second.initialize(params));
+        auto& second_optimizer = second.get_strategy_mutable().get_optimizer();
+        EXPECT_EQ(second_optimizer.vram_growth_reserve(), 0u);
+        EXPECT_EQ(first_optimizer.vram_growth_reserve(), reserve);
+        ASSERT_TRUE(training::TrainerRetryTestAccess::recover_with_sync_status(second, error, cudaSuccess));
+        EXPECT_EQ(second_optimizer.vram_growth_reserve(), reserve);
+        EXPECT_EQ(first_optimizer.vram_growth_reserve(), reserve);
     }
 
     TEST(CheckpointVersionTest, VersionOneWithoutSparsityLoads) {
@@ -2611,6 +2641,96 @@ namespace {
         std::filesystem::remove_all(output, ignored);
     }
 
+    TEST_F(ProjectCheckpointTrainerInstall, HeadlessSkyboxProjectSaveEmbedsBackgroundShellAndRespectsExplicitSolidColor) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_headless_skybox_view_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto project_path = output / "project.licht";
+
+        auto run_headless_skybox = [&] {
+            lfs::core::param::TrainingParameters params;
+            params.dataset.data_path = dataset;
+            params.dataset.images = TEST_IMAGES;
+            params.dataset.max_width = 64;
+            params.dataset.output_path = output;
+            params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            params.optimization.iterations = 2;
+            params.optimization.sh_degree = 0;
+            params.optimization.headless = true;
+            params.optimization.max_cap = 1000;
+            params.optimization.start_refine = 0;
+            params.optimization.stop_refine = 0;
+            params.optimization.save_steps = {2};
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            lfs::training::grant_headless_project_saves(trainer, params);
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            trainer.shutdown();
+        };
+
+        auto count_background_nodes = [](const lfs::io::project::ProjectDocument& doc) {
+            const auto nodes = doc.scene_graph().nodes();
+            EXPECT_TRUE(nodes.has_value());
+            int count = 0;
+            if (nodes) {
+                for (const auto& rec : *nodes) {
+                    if (rec.type == "splat" && rec.name == "Background") {
+                        ++count;
+                        EXPECT_TRUE(rec.payload.has_value() && rec.payload->fourcc == "SPLT");
+                        EXPECT_NE(doc.find_splat(rec.uuid), nullptr);
+                    }
+                }
+            }
+            return count;
+        };
+
+        // 1. Fresh headless skybox run embeds a separate Background SPLT node and leaves VIEW at SolidColor (0).
+        ASSERT_NO_FATAL_FAILURE(run_headless_skybox());
+        ASSERT_TRUE(std::filesystem::is_regular_file(project_path));
+        {
+            auto doc = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(doc) << lfs::format_for_developer(doc.error());
+            const auto env_mode = doc->view().dom().get<int>("render_settings.environment_mode");
+            EXPECT_TRUE(!env_mode || *env_mode == 0);
+            EXPECT_EQ(count_background_nodes(*doc), 1);
+
+            const auto ids = doc->checkpoint_uuids();
+            ASSERT_EQ(ids.size(), 1u);
+            bool has_skybox = false;
+            ASSERT_TRUE(doc->find_checkpoint(ids.front())->visit_stream([&](std::istream& s, uint64_t bytes) -> lfs::Result<void> {
+                if (const auto h = lfs::core::load_checkpoint_header(s, bytes))
+                    has_skybox = lfs::training::load_checkpoint_skybox(s, bytes, *h).has_value();
+                return {};
+            }));
+            EXPECT_TRUE(has_skybox);
+
+            ASSERT_TRUE(doc->edit_view().dom().set("render_settings.environment_mode", 0));
+            ASSERT_TRUE(doc->edit_view().dom().set("render_settings.environment_mode_explicit", true));
+            ASSERT_TRUE(doc->save(project_path));
+        }
+
+        // 2. Subsequent headless save preserves explicit SolidColor and refreshes Background without duplicates.
+        ASSERT_NO_FATAL_FAILURE(run_headless_skybox());
+        {
+            auto doc = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(doc) << lfs::format_for_developer(doc.error());
+            EXPECT_EQ(doc->view().dom().get<int>("render_settings.environment_mode"), 0);
+            EXPECT_EQ(doc->view().dom().get<bool>("render_settings.environment_mode_explicit"), true);
+            EXPECT_EQ(count_background_nodes(*doc), 1);
+        }
+
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
     TEST_F(ProjectCheckpointTrainerInstall, POPSpaExplicitRequestAndCLISnapshotBothCaptureTargetIteration) {
         const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
         if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
@@ -3160,6 +3280,165 @@ namespace {
         EXPECT_GT(require_result(ProjectReader::open(path)).commit().generation, before);
         trainer.shutdown();
         EXPECT_TRUE(trainer.get_project_snapshot_metrics().last_writer_error.empty());
+    }
+
+    // With no training loop left, a save still runs both save hooks before save_project_to
+    // returns, paired by snapshot_id; a save refused before its writer started ends not ok.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveHooksHearStartAndEndOfSaveAfterTraining) {
+        using namespace lfs::training;
+        using namespace lfs::test::licht;
+        TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 1);
+        params.optimization.enable_eval = false;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(initializeTrainingModel(params, scene));
+        Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        grant_headless_project_saves(trainer, params);
+        const auto trained = trainer.train();
+        ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+
+        const auto path = temporary.path / "after_training.licht";
+        std::vector<std::pair<ControlHook, HookContext>> heard;
+        {
+            lfs::event::ScopedHandler hooks;
+            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd}) {
+                hooks.subscribe_hook(hook, [&heard, hook](const HookContext& ctx) {
+                    heard.emplace_back(hook, ctx);
+                });
+            }
+
+            ASSERT_TRUE(trainer.save_project_to(path, 1));
+            ASSERT_EQ(heard.size(), 2u);
+
+            // An empty model fails during preparation, before the writer starts.
+            auto& means = trainer.get_strategy_mutable().get_model().means();
+            auto original_means = std::move(means);
+            means = lfs::core::Tensor::zeros({0, 3}, lfs::core::Device::CUDA);
+            EXPECT_FALSE(trainer.save_project_to(temporary.path / "refused.licht", 1));
+            means = std::move(original_means);
+        }
+        trainer.shutdown();
+
+        ASSERT_EQ(heard.size(), 4u);
+        for (const auto& [hook, ctx] : heard) {
+            ASSERT_TRUE(ctx.save);
+            EXPECT_EQ(ctx.iteration, 1);
+            EXPECT_EQ(ctx.trainer, &trainer);
+            EXPECT_EQ(ctx.save->type, SaveType::Save);
+        }
+
+        const auto& [written_start_hook, written_start] = heard[0];
+        const auto& [written_end_hook, written_end] = heard[1];
+        EXPECT_EQ(written_start_hook, ControlHook::SaveStart);
+        EXPECT_EQ(written_end_hook, ControlHook::SaveEnd);
+        EXPECT_FALSE(written_start.save->snapshot_id.empty());
+        EXPECT_EQ(written_end.save->snapshot_id, written_start.save->snapshot_id);
+        EXPECT_EQ(written_end.save->path, lfs::core::path_to_utf8(path));
+        EXPECT_TRUE(written_end.save->ok);
+        EXPECT_TRUE(written_end.save->error.empty());
+        EXPECT_GT(written_end.save->generation, 0u);
+        EXPECT_EQ(written_end.save->bytes, std::filesystem::file_size(path));
+
+        const auto& [refused_start_hook, refused_start] = heard[2];
+        const auto& [refused_end_hook, refused_end] = heard[3];
+        EXPECT_EQ(refused_start_hook, ControlHook::SaveStart);
+        EXPECT_EQ(refused_end_hook, ControlHook::SaveEnd);
+        EXPECT_NE(refused_start.save->snapshot_id, written_start.save->snapshot_id);
+        EXPECT_EQ(refused_end.save->snapshot_id, refused_start.save->snapshot_id);
+        EXPECT_FALSE(refused_end.save->ok);
+        EXPECT_FALSE(refused_end.save->error.empty());
+        EXPECT_EQ(refused_end.save->bytes, 0u);
+    }
+
+    // While training is paused, the paused loop takes a save and runs both its hooks on the
+    // training thread: its on_save_end does not wait for training to resume.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveWhilePausedEndsBeforeTrainingResumes) {
+        using namespace lfs::training;
+        using namespace lfs::test::licht;
+        TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 3);
+        params.optimization.enable_eval = false;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(initializeTrainingModel(params, scene));
+        Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        grant_headless_project_saves(trainer, params);
+
+        struct Heard {
+            ControlHook hook;
+            HookContext ctx;
+            std::thread::id thread;
+            bool paused = false;
+        };
+        std::mutex mutex;
+        std::vector<Heard> heard;
+        std::thread::id training_thread;
+        const auto heard_count = [&] {
+            std::lock_guard lock(mutex);
+            return heard.size();
+        };
+        std::optional<lfs::Status> trained;
+        {
+            lfs::event::ScopedHandler hooks;
+            hooks.subscribe_hook(ControlHook::PostStep, [&](const HookContext& ctx) {
+                if (ctx.trainer == &trainer && ctx.iteration == 1) {
+                    std::lock_guard lock(mutex);
+                    training_thread = std::this_thread::get_id();
+                    trainer.request_pause();
+                }
+            });
+            for (const auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd}) {
+                hooks.subscribe_hook(hook, [&, hook](const HookContext& ctx) {
+                    std::lock_guard lock(mutex);
+                    heard.push_back({hook, ctx, std::this_thread::get_id(), trainer.is_paused()});
+                });
+            }
+
+            // Leaving this scope stops and joins training, so a failed check cannot leave it paused.
+            std::jthread training([&](const std::stop_token stop) { trained.emplace(trainer.train(stop)); });
+            ASSERT_TRUE(waitUntil([&] { return trainer.is_paused(); }, std::chrono::seconds(60)));
+            ASSERT_NE(trainer.request_project_save(), 0u);
+            const bool ended = waitUntil([&] { return heard_count() >= 2; }, std::chrono::seconds(60));
+            trainer.request_resume();
+            ASSERT_TRUE(ended) << "on_save_end did not run while training was paused";
+            training.join();
+        }
+        ASSERT_TRUE(trained.has_value());
+        ASSERT_TRUE(*trained) << lfs::format_for_developer(trained->error());
+        trainer.shutdown();
+
+        // The save made while paused, then the final save once training completed.
+        ASSERT_EQ(heard.size(), 4u);
+        const auto& start = heard[0];
+        const auto& end = heard[1];
+        EXPECT_EQ(start.hook, ControlHook::SaveStart);
+        EXPECT_EQ(end.hook, ControlHook::SaveEnd);
+        for (const auto* event : {&start, &end}) {
+            ASSERT_TRUE(event->ctx.save);
+            EXPECT_TRUE(event->paused);
+            EXPECT_EQ(event->thread, training_thread);
+            EXPECT_EQ(event->ctx.trainer, &trainer);
+            EXPECT_EQ(event->ctx.save->type, SaveType::Save);
+        }
+        EXPECT_FALSE(start.ctx.save->snapshot_id.empty());
+        EXPECT_EQ(end.ctx.save->snapshot_id, start.ctx.save->snapshot_id);
+        EXPECT_EQ(end.ctx.save->path, lfs::core::path_to_utf8(params.dataset.project_file()));
+        EXPECT_TRUE(end.ctx.save->ok) << end.ctx.save->error;
+        EXPECT_GT(end.ctx.save->bytes, 0u);
+
+        const auto& final_start = heard[2];
+        const auto& final_end = heard[3];
+        EXPECT_EQ(final_start.hook, ControlHook::SaveStart);
+        EXPECT_EQ(final_end.hook, ControlHook::SaveEnd);
+        ASSERT_TRUE(final_end.ctx.save);
+        EXPECT_FALSE(final_end.paused);
+        EXPECT_EQ(final_end.ctx.save->type, SaveType::Final);
+        EXPECT_GT(final_end.ctx.save->generation, end.ctx.save->generation);
     }
 
     TEST_F(ProjectCheckpointTrainerInstall,
@@ -5076,6 +5355,115 @@ namespace {
             EXPECT_TRUE(loaded.params.optimization.calibration_correction);
             EXPECT_EQ(restored.field().to_vector(), std::vector<float>(fixture.values.size(), 0.0f));
             EXPECT_EQ(warnings.size(), 1u);
+        }
+    }
+
+    struct SkyboxCheckpoints : CalibrationCorrectionCheckpoints {
+        lfs::training::BackgroundSH sky;
+        std::vector<float> sky_values;
+
+        SkyboxCheckpoints() {
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            sky_values.resize(3 * 16 * 3);
+            for (size_t i = 0; i < sky_values.size(); ++i)
+                sky_values[i] = 0.003f * static_cast<float>(static_cast<int>(i % 41) - 20) + (i >= 96 ? 0.5f : 0.0f);
+            sky.adopt({.degree = 3,
+                       .step = 7,
+                       .values = lfs::core::Tensor::from_vector(sky_values, {3, 16, 3}, lfs::core::Device::CUDA),
+                       .grad = lfs::core::Tensor::zeros({16, 3}, lfs::core::Device::CUDA),
+                       .up_axis = {0.15f, -0.96f, 0.23f}});
+        }
+
+        std::string write_with(const bool correction, const lfs::core::param::BackgroundMode mode,
+                               const lfs::training::BackgroundSH* sky_ptr) {
+            auto run = params;
+            run.optimization.calibration_correction = correction;
+            run.optimization.bg_mode = mode;
+            std::ostringstream out(std::ios::binary);
+            auto serialized = lfs::training::serialize_checkpoint(out, 1500, strategy, run, nullptr, nullptr, nullptr,
+                                                                  nullptr, nullptr, &warp, sky_ptr);
+            EXPECT_TRUE(serialized.has_value()) << lfs::format_for_developer(serialized.error());
+            return out.str();
+        }
+
+        std::string write_with(const bool correction, const lfs::core::param::BackgroundMode mode) {
+            return write_with(correction, mode, &sky);
+        }
+
+        Loaded load_with(const std::string& bytes, lfs::training::CalibrationCorrection* correction,
+                         lfs::training::BackgroundSH* destination) {
+            Loaded loaded{.model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA), .params = params};
+            lfs::training::MCMC target_strategy(*loaded.model);
+            std::istringstream input(bytes, std::ios::binary);
+            loaded.iteration = lfs::training::load_checkpoint(
+                input, bytes.size(), target_strategy, loaded.params, nullptr, nullptr, nullptr, {},
+                "sky background test", nullptr, nullptr, nullptr, correction, destination);
+            return loaded;
+        }
+    };
+
+    TEST(CheckpointSkyboxTest, RoundTripsWithCalibrationAndReadsFastSnapshot) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+        for (const bool correction : {false, true}) {
+            const auto bytes = fixture.write_with(correction, BackgroundMode::Skybox);
+            const auto header = checkpoint_header_of(bytes);
+            lfs::training::BackgroundSH restored(0);
+            lfs::training::CalibrationCorrection warp(5);
+            const auto loaded = fixture.load_with(bytes, &warp, &restored);
+            ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+            EXPECT_EQ(*loaded.iteration, 1500);
+            EXPECT_EQ(loaded.params.optimization.bg_mode, BackgroundMode::Skybox);
+            EXPECT_EQ(restored.degree(), 3);
+            EXPECT_EQ(restored.step_count(), 7);
+            EXPECT_EQ(restored.values().to_vector(), fixture.sky_values);
+            EXPECT_EQ(warp.field().to_vector(),
+                      correction ? fixture.values : std::vector<float>(fixture.values.size(), 0.0f));
+
+            std::istringstream snap_in(bytes, std::ios::binary);
+            const auto snap = lfs::training::load_checkpoint_skybox(snap_in, bytes.size(), header);
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_EQ(snap->degree, 3);
+            EXPECT_EQ(snap->revision, 8u);
+            EXPECT_EQ(std::memcmp(snap->coeffs.data(), fixture.sky_values.data(), 48 * sizeof(float)), 0);
+            EXPECT_EQ(snap->up_axis, fixture.sky.up_axis());
+        }
+
+        // Unstepped SolidColor writes no sky block; stepped skybox saved under SolidColor is preserved.
+        const auto plain = fixture.write_with(false, BackgroundMode::SolidColor, nullptr);
+        const auto plain_hdr = checkpoint_header_of(plain);
+        EXPECT_EQ(plain_hdr.params_json_offset + plain_hdr.params_json_size, plain.size());
+        std::istringstream plain_in(plain, std::ios::binary);
+        EXPECT_FALSE(lfs::training::load_checkpoint_skybox(plain_in, plain.size(), plain_hdr).has_value());
+
+        const auto solid_trained = fixture.write_with(false, BackgroundMode::SolidColor, &fixture.sky);
+        lfs::training::BackgroundSH preserved(0);
+        ASSERT_TRUE(fixture.load_with(solid_trained, nullptr, &preserved).iteration.has_value());
+        EXPECT_EQ(preserved.step_count(), 7);
+        EXPECT_EQ(preserved.values().to_vector(), fixture.sky_values);
+    }
+
+    TEST(CheckpointSkyboxTest, DamagedSkyBlockFallsBackToNeutralGrey) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+        const auto bytes = fixture.write_with(true, BackgroundMode::Skybox);
+        const auto sky_tag_at = bytes.rfind(std::string("BSFL", 4));
+        ASSERT_NE(sky_tag_at, std::string::npos);
+        auto bad_degree = bytes;
+        bad_degree[sky_tag_at + sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint32_t)] = 4;
+
+        for (const auto& damaged : {bytes.substr(0, bytes.size() - 16), bad_degree}) {
+            lfs::training::BackgroundSH restored;
+            lfs::training::CalibrationCorrection warp(5);
+            const auto loaded = fixture.load_with(damaged, &warp, &restored);
+            ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+            EXPECT_EQ(warp.field().to_vector(), fixture.values);
+            EXPECT_EQ(restored.step_count(), 0);
+            EXPECT_EQ(restored.values().to_vector(), std::vector<float>(3 * 16 * 3, 0.0f));
+
+            const auto hdr = checkpoint_header_of(damaged);
+            std::istringstream snap_in(damaged, std::ios::binary);
+            EXPECT_FALSE(lfs::training::load_checkpoint_skybox(snap_in, damaged.size(), hdr).has_value());
         }
     }
 

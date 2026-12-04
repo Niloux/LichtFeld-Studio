@@ -42,6 +42,38 @@ namespace lfs::core::param {
             .precision(0)
             .ui_step(100)
             .all_strategies()
+            .int_prop(&OptimizationParameters::sb_lobes,
+                      "sb_lobes", "Spherical Beta Lobes", d.sb_lobes, 0, 8,
+                      "Spherical Beta specular lobes per splat, added on top of the SH color; 0 turns it off")
+            .flags(PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .float_prop(&OptimizationParameters::sb_params_lr,
+                        "sb_params_lr", "Spherical Beta LR", d.sb_params_lr, 0.0f, 0.1f,
+                        "Learning rate for Spherical Beta lobe parameters")
+            .precision(4)
+            .ui_step(1e-4)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .int_prop(&OptimizationParameters::sb_start_iter,
+                      "sb_start_iter", "Spherical Beta Start Iteration", d.sb_start_iter, 0, 100000,
+                      "Iteration at which Spherical Beta lobes activate")
+            .precision(0)
+            .ui_step(100)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .float_prop(&OptimizationParameters::sb_min_beta,
+                        "sb_min_beta", "Spherical Beta Min Sharpness", d.sb_min_beta, -4.0f, 4.0f,
+                        "Minimum sharpness parameter beta (exponent = 4 * exp(beta)) preventing wide diffuse lobes")
+            .precision(2)
+            .ui_step(0.1)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .bool_prop(&OptimizationParameters::sb_strip_on_export,
+                       "sb_strip_on_export", "Strip SB on Export", d.sb_strip_on_export,
+                       "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0")
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mcmc", "mrnf"})
+            .all_strategies()
             .int_prop(&OptimizationParameters::max_cap,
                       "max_cap", "Max Gaussians", d.max_cap, 1000, 200000000,
                       "Maximum number of gaussians")
@@ -250,6 +282,19 @@ namespace lfs::core::param {
             .precision(4)
             .ui_step(0.001)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .float_prop(&OptimizationParameters::sb_color_reg,
+                        "sb_color_reg", "Spherical Beta Color Penalty", d.sb_color_reg, 0.0f, 10.0f,
+                        "Keeps the Spherical Beta lobe colors small so lobes cannot flare in colors from new viewpoints; 0 turns it off")
+            .strategies({"mrnf"})
+            .precision(4)
+            .ui_step(0.01)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+
+            .float_prop(&OptimizationParameters::gut_vis_opacity_entropy_reg,
+                        "gut_vis_opacity_entropy_reg", "GUT Visible Opacity Penalty",
+                        d.gut_vis_opacity_entropy_reg, 0.0f, std::numeric_limits<float>::max(),
+                        "Penalizes broad translucent splats during GUT MRNF refinement", PropUIHint::Hidden)
+            .strategies({"mrnf"})
 
             .all_strategies()
             .float_prop(&OptimizationParameters::thin_structure_weight,
@@ -507,8 +552,8 @@ namespace lfs::core::param {
             .all_strategies()
             .int_prop(&OptimizationParameters::exposure_correction_grid_start_iter,
                       "exposure_correction_grid_start_iter", "Grid start iteration",
-                      d.exposure_correction_grid_start_iter, 0, 100000,
-                      "Iteration at which the local residual grid starts training")
+                      d.exposure_correction_grid_start_iter, -1, 100000,
+                      "Iteration at which the local residual grid starts training (-1 disables the grid)")
             .locale("training_params.exposure_correction_grid_start")
             .tooltip("training.tooltip.exposure_correction_grid_start")
             .precision(0)
@@ -619,34 +664,6 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.opacity_decay")
             .precision(4)
             .ui_step(0.0001)
-            .flags(PROP_ADVANCED)
-            .strategies({"mrnf"})
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::mrnf_vcp_protect,
-                       "mrnf_vcp_protect", "VCP Protect", d.mrnf_vcp_protect,
-                       "Keep splats that carry multi-view reconstruction error from MRNF retire and growth exchange")
-            .locale("training.advanced.mrnf_vcp_protect")
-            .tooltip("training.tooltip.mrnf_vcp_protect")
-            .flags(PROP_ADVANCED)
-            .strategies({"mrnf"})
-            .all_strategies()
-            .float_prop(&OptimizationParameters::mrnf_vcp_retire_weight,
-                        "mrnf_vcp_retire_weight", "VCP Retire Weight", d.mrnf_vcp_retire_weight, 0.0f, 1.0f,
-                        "Share of the retire key given to the multi-view error; 0 keeps the reach-only order")
-            .locale("training.advanced.mrnf_vcp_retire_weight")
-            .tooltip("training.tooltip.mrnf_vcp_retire_weight")
-            .precision(3)
-            .ui_step(0.01)
-            .flags(PROP_ADVANCED)
-            .strategies({"mrnf"})
-            .all_strategies()
-            .float_prop(&OptimizationParameters::mrnf_vcp_exchange_weight,
-                        "mrnf_vcp_exchange_weight", "VCP Exchange Weight", d.mrnf_vcp_exchange_weight, 0.0f, 1.0f,
-                        "Share of the exchange rank given to the multi-view error; 0 keeps the contribution-only order")
-            .locale("training.advanced.mrnf_vcp_exchange_weight")
-            .tooltip("training.tooltip.mrnf_vcp_exchange_weight")
-            .precision(3)
-            .ui_step(0.01)
             .flags(PROP_ADVANCED)
             .strategies({"mrnf"})
             .all_strategies()
@@ -793,7 +810,7 @@ namespace lfs::core::param {
                        "ppisp_holdout_appearance", "Held-Out Photo Appearance", d.ppisp_holdout_appearance,
                        {{"Mean", PPISPHoldoutAppearance::Mean, "training.options.ppisp_holdout_appearance.mean", "mean"},
                         {"Nearest", PPISPHoldoutAppearance::Nearest, "training.options.ppisp_holdout_appearance.nearest", "nearest"}},
-                       "Exposure and white balance used to evaluate held-out photos: nearest blends the training photos shot just before and after, mean uses one average setting")
+                       "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure")
             .locale("training_params.ppisp_holdout_appearance")
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
@@ -849,6 +866,12 @@ namespace lfs::core::param {
                        "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::session_colors,
+                       "session_colors", "Per-day colors", d.session_colors,
+                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
+            .locale("training.save.session_colors")
+            .tooltip("training.tooltip.session_colors")
             .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
@@ -1137,23 +1160,10 @@ namespace lfs::core::param {
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
                         {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
-                        {"SkySH", BackgroundMode::SkySH, "training.options.bg.sky_sh", "sky_sh"}},
+                        {"Skybox", BackgroundMode::Skybox, "training.options.bg.skybox", "skybox"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
-            .all_strategies()
-            .float_prop(&OptimizationParameters::sky_sh_lr,
-                        "sky_sh_lr", "Sky SH Learning Rate", d.sky_sh_lr,
-                        1e-6f, 0.1f,
-                        "Adam learning rate for the learned low-order SH sky background "
-                        "(bg_mode = sky_sh); the sky is initialised from high-confidence sky pixels",
-                        PropUIHint::Input)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::sky_sh_rgb_gain,
-                       "sky_sh_rgb_gain", "Sky Per-Frame RGB Gain", d.sky_sh_rgb_gain,
-                       "Optional per-frame RGB gain multiplying the learned sky B(dir), default off")
-            .flags(PROP_ADVANCED)
             .all_strategies()
             .build();
     }

@@ -33,6 +33,7 @@ set(GSPLAT_SOURCES
         RasterizeToPixelsFromWorld3DGSFwd.cu
         PopScores.cu
         RelocationCUDA.cu
+        SphericalBetaCUDA.cu
         SphericalHarmonicsCUDA.cu
         TsdfFusion.cu
 )

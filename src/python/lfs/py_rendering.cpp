@@ -762,7 +762,10 @@ namespace lfs::python {
         // Background
         add_color3(&Proxy::background_color, "background_color", "Color", "Viewport background color", {0.0, 0.0, 0.0});
         add_int_enum(&Proxy::environment_mode, "environment_mode", "Environment", "Viewport background mode",
-                     {{"Solid Color", "SOLID_COLOR", 0}, {"Equirectangular HDRI", "EQUIRECTANGULAR", 1}}, 0);
+                     {{"Solid Color", "SOLID_COLOR", 0},
+                      {"Equirectangular HDRI", "EQUIRECTANGULAR", 1},
+                      {"Skybox", "SKYBOX", 2}},
+                     0);
         add_string(&Proxy::environment_map_path, "environment_map_path", "Preset",
                    "Relative asset path or absolute HDRI path for the environment background",
                    std::string(vis::kDefaultEnvironmentMapPath));
@@ -1620,16 +1623,24 @@ namespace lfs::python {
             target_width = std::max(1, target_width);
             target_height = std::max(1, target_height);
 
+            auto* const viewer = get_visualizer();
+            const auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
             const bool export_hdr_environment =
                 render_settings &&
                 render_settings->environment_mode ==
                     static_cast<int>(vis::EnvironmentBackgroundMode::Equirectangular) &&
                 !render_settings->environment_map_path.empty();
+            const bool export_skybox_environment =
+                render_settings &&
+                render_settings->environment_mode ==
+                    static_cast<int>(vis::EnvironmentBackgroundMode::Skybox) &&
+                rendering_manager && rendering_manager->hasLearnedSkybox();
+            const bool export_environment = export_hdr_environment || export_skybox_environment;
             image = unwrap(renderCurrentViewExport(
                 *view_info, target_width, target_height,
-                transparent              ? vis::ExportPostProcessMode::Transparent
-                : export_hdr_environment ? vis::ExportPostProcessMode::EnvironmentComposite
-                                         : vis::ExportPostProcessMode::Opaque));
+                transparent          ? vis::ExportPostProcessMode::Transparent
+                : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
+                                     : vis::ExportPostProcessMode::Opaque));
         }
 
         const auto comment = core::provenance_to_json(

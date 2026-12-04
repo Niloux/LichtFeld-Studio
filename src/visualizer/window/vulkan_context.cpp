@@ -4701,7 +4701,9 @@ namespace lfs::vis {
             return fail("Vulkan swapchain does not support color attachment usage");
         }
 
-        uint32_t image_count = support.capabilities.minImageCount + 1;
+        uint32_t image_count = support.capabilities.minImageCount >= 3u
+                                   ? support.capabilities.minImageCount
+                                   : support.capabilities.minImageCount + 1u;
         if (support.capabilities.maxImageCount > 0 && image_count > support.capabilities.maxImageCount) {
             image_count = support.capabilities.maxImageCount;
         }

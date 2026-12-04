@@ -458,6 +458,9 @@ namespace lfs::training {
                 reset_optimizer_state_at_indices(ParamType::Sh0);
                 reset_optimizer_state_at_indices(ParamType::ShN);
                 reset_optimizer_state_at_indices(ParamType::Opacity);
+                if (_splat_data->has_spherical_beta()) {
+                    reset_optimizer_state_at_indices(ParamType::SbParams);
+                }
             } else {
                 // fused Adam-scale zero for split parents (legacy codec fast path).
                 {
@@ -526,10 +529,15 @@ namespace lfs::training {
 
             // Fill free slots first, then append. One q16 batch so fill dests and the
             // append tail share a single decode/overlay/encode per touched 256-splat block.
+            lfs::core::Tensor second_sb;
+            if (_splat_data->has_spherical_beta()) {
+                second_sb = _splat_data->sb_params().index_select(0, chunk_idxs).contiguous();
+            }
             lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
             auto [filled_indices, remaining] = fill_free_slots_with_data(
                 second_positions, second_rotations, second_scales,
-                second_sh0, second_shN, second_opacities, chunk_count, &shn_batch);
+                second_sh0, second_shN, second_opacities, chunk_count, &shn_batch,
+                second_sb.is_valid() ? &second_sb : nullptr);
             const int64_t chunk_filled = chunk_count - remaining;
             num_filled += chunk_filled;
             num_appended += remaining;
@@ -590,6 +598,11 @@ namespace lfs::training {
                     auto append_shN = second_shN.slice(0, chunk_filled, chunk_count);
                     shn_batch.append(append_shN, old_size);
                 }
+                if (_splat_data->has_spherical_beta()) {
+                    auto append_sb = _splat_data->sb_params().index_select(0, chunk_idxs).contiguous();
+                    _splat_data->sb_params().append_zeros(n_remaining);
+                    _splat_data->sb_params().index_put_(new_indices, append_sb);
+                }
 
                 // Update optimizer states
                 _optimizer->extend_state_for_new_params(ParamType::Means, n_remaining);
@@ -598,6 +611,9 @@ namespace lfs::training {
                 _optimizer->extend_state_for_new_params(ParamType::Sh0, n_remaining);
                 _optimizer->extend_state_for_new_params(ParamType::ShN, n_remaining);
                 _optimizer->extend_state_for_new_params(ParamType::Opacity, n_remaining);
+                if (_splat_data->has_spherical_beta()) {
+                    _optimizer->extend_state_for_new_params(ParamType::SbParams, n_remaining);
+                }
             }
             shn_batch.flush();
         }
@@ -719,7 +735,7 @@ namespace lfs::training {
         }
 
         if (is_refining(iter)) {
-            const RefineVramWindow vram_window(*_splat_data);
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
             _pending_failure_snapshot = {};
             // No edge scores reach the strategy while PPISP distillation freezes the Gaussians.
             if (_precompute_valid)
@@ -978,6 +994,9 @@ namespace lfs::training {
         zero_optimizer_state(ParamType::Sh0);
         zero_optimizer_state(ParamType::ShN);
         zero_optimizer_state(ParamType::Opacity);
+        if (_splat_data->has_spherical_beta()) {
+            zero_optimizer_state(ParamType::SbParams);
+        }
 
         if (_error_score_max.is_valid() && _error_score_max.ndim() == 1 && _error_score_max.numel() >= _splat_data->size()) {
             auto zeros = lfs::core::Tensor::zeros({static_cast<size_t>(num_pruned)}, _error_score_max.device());
@@ -997,7 +1016,8 @@ namespace lfs::training {
         const lfs::core::Tensor& shN,
         const lfs::core::Tensor& opacities,
         int64_t count,
-        lfs::training::sh_value::ShNMutationBatch* shn_batch) {
+        lfs::training::sh_value::ShNMutationBatch* shn_batch,
+        const lfs::core::Tensor* sb_params) {
 
         if (!_free_mask.is_valid() || count == 0) {
             return {lfs::core::Tensor(), count};
@@ -1065,6 +1085,11 @@ namespace lfs::training {
         // Zero residual grads so the post-densify Adam step does not use
         // previous-occupant / pre-split gradients on rewritten rows.
         zero_adam_grads_at_indices(*_optimizer, target_indices, layout_rest);
+        if (_splat_data->has_spherical_beta() && sb_params != nullptr &&
+            sb_params->is_valid() && sb_params->numel() > 0) {
+            auto sb_slice = sb_params->slice(0, 0, slots_to_fill).contiguous();
+            _splat_data->sb_params().index_put_(target_indices, sb_slice);
+        }
 
         // Merge: joint-codec state resets via optimizer API (fused scale-zero is a no-op
         // for joint state); legacy codec relies on the fused fill kernel having zeroed scales.
@@ -1110,6 +1135,9 @@ namespace lfs::training {
                 reset_optimizer_state(ParamType::Sh0);
                 reset_optimizer_state(ParamType::ShN);
                 reset_optimizer_state(ParamType::Opacity);
+                if (_splat_data->has_spherical_beta()) {
+                    reset_optimizer_state(ParamType::SbParams);
+                }
             }
         }
 

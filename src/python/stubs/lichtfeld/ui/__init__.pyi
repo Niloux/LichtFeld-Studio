@@ -1977,6 +1977,9 @@ def open_folder_dialog(title: str = 'Select Folder', start_dir: str = '') -> str
     Open a folder selection dialog. Returns empty string if cancelled. title is accepted for compatibility and currently ignored.
     """
 
+def open_file_dialog(start_dir: str = '') -> str:
+    """Open a native file picker. Returns an empty string on cancellation."""
+
 def open_project_file_dialog(start_dir: str = '') -> str:
     """
     Open a file dialog to select a LichtFeld project (.licht). Returns empty string if cancelled.
@@ -2588,7 +2591,7 @@ def on_open_image_preview(callback: object, include_sequence: bool = False) -> N
 
 def sam_preview_submit(path: str, revision: str, mtime_ns: int, size_bytes: int, points: Sequence[Sequence[float]], box: Sequence[float] | None = None, refine_request: int = 0, refine_candidate: int = -1, weights: str = '', export_candidate: int = -1, exclude: bool = False, sequence: object | None = None, semantic: object | None = None) -> int:
     """
-    UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; the shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.
+    UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; optional frames [first, last] searches an inclusive zero-based extraction interval without approving or saving proposals. The shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.
     """
 
 def sam_preview_sequence_frames(run: str, first: int = 0, count: int = 64) -> list:
@@ -3238,6 +3241,9 @@ def get_mcp_status() -> dict:
 
 def get_mcp_log_directory() -> str:
     """Return the MCP per-session log directory"""
+
+def open_preferences(section: str = '') -> None:
+    """Open Preferences at the requested section"""
 
 def take_preferences_section_request() -> str:
     """Consume a requested Preferences section name"""

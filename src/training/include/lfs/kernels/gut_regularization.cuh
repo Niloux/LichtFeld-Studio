@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cstdint>
 
 namespace lfs::training::kernels {
 
@@ -33,5 +34,28 @@ namespace lfs::training::kernels {
         float* dc_loss_out,
         cudaStream_t stream = nullptr,
         const GutShapeRegularization& shape = {});
+
+    // Only projected rows have initialized mip compensation. Preserve values from other tiles.
+    void capture_gut_mip_compensation(
+        const int32_t* radii, const float* compensation, float* view_compensation,
+        size_t n, cudaStream_t stream);
+
+    // One update per camera after all tiles have contributed to the MRNF coverage row.
+    void launch_gut_visible_opacity_regularization(
+        const float* opacity_raw, const float* coverage, const float* mip_compensation,
+        float* opacity_grad, size_t n, float weight, float inverse_image_area, cudaStream_t stream);
+
+    // Post-step Spherical Beta constraint kernel: applies visible-only decoupled color decay
+    // (p_rgb -= color_decay * d_softplus(p_rgb)), floors raw RGB at -0.75 to prevent permanent
+    // float32 gradient death, and clamps sharpness beta into [min_beta, max_beta].
+    void launch_gut_sb_post_step(
+        float* sb_params, // [N, sb_lobes * 6]
+        size_t n,
+        int sb_lobes,
+        float min_beta,
+        float max_beta,
+        float color_decay,
+        const float* blend_peak = nullptr, // [N], nullable; when non-null, decays visible splats only
+        cudaStream_t stream = nullptr);
 
 } // namespace lfs::training::kernels

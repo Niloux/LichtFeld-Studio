@@ -67,6 +67,8 @@ namespace lfs::vis {
 
     namespace {
         constexpr float kWasdShiftSpeedBonus = 20.0f;
+        // Walk speed is a pace, so Shift scales it like the gamepad Fast button.
+        constexpr float kWalkShiftSpeedMultiplier = 1.6f;
         constexpr double kCameraContextMenuDragThreshold = 4.0;
         constexpr double kCameraFrustumClickThreshold = 5.0;
         namespace string_keys = lichtfeld::Strings;
@@ -2292,8 +2294,11 @@ namespace lfs::vis {
                 if (auto* const rendering = services().renderingOrNull();
                     rendering && (rendering->isGTComparisonActive() || rendering->hasGTComparisonAvailable())) {
                     cmd::ToggleGTComparison{}.emit();
+                } else if (auto* const rendering_for_nodes = services().renderingOrNull();
+                           rendering_for_nodes && rendering_for_nodes->isNodeComparisonActive()) {
+                    cmd::ToggleSplitView{}.emit();
                 } else if (const auto* const scene_manager = services().sceneOrNull();
-                           scene_manager && plyComparisonNodes(scene_manager->getScene()).size() >= 2) {
+                           scene_manager && nodeComparisonNodes(scene_manager->getScene()).size() >= 2) {
                     cmd::ToggleSplitView{}.emit();
                 }
                 return;
@@ -3259,7 +3264,8 @@ namespace lfs::vis {
                     keys_active && keys_movement_[0], keys_active && keys_movement_[2],
                     keys_active && keys_movement_[1], keys_active && keys_movement_[3],
                     false, false);
-                const auto velocity = camera.walkVelocity(movement, walk_settings.speed);
+                const float speed_multiplier = movement_speed_bonus > 0.0f ? kWalkShiftSpeedMultiplier : 1.0f;
+                const auto velocity = camera.walkVelocity(movement, walk_settings.speed * speed_multiplier);
                 core::advanceWalk(walk_state_, walk_settings, up, velocity, delta_time, walkQuery());
                 const auto delta = walk_state_.presentation - camera.t;
                 camera.t += delta;
@@ -3438,6 +3444,13 @@ namespace lfs::vis {
                 continue;
             } else if (lfs::io::is_ssog_path(filepath)) {
                 splat_files.push_back(filepath);
+            } else if (ext == ".opf") {
+                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                    dataset_path = filepath;
+                } else {
+                    skipped_files.push_back(path_str);
+                    has_unrecognized_files = true;
+                }
             } else if (ext == ".json") {
                 if (lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;

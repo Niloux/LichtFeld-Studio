@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -196,7 +197,7 @@ namespace lfs::core {
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
             Random,     // Random per-pixel colors each iteration
-            SkySH       // Learned low-order SH sky: background B(dir) supervised by sky pixels only
+            Skybox      // Learned spherical-harmonics sky of the ray direction
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -281,12 +282,26 @@ namespace lfs::core {
             // 0 disables. Applied until stop_refine, at the densify-safe mutation point.
             size_t morton_reorder_interval = 1'000;
             int sh_degree = 3;
+            // Spherical Beta view-dependent color (Beta Splatting, Liu et al.). Additive lobes on
+            // top of the SH base color; orthogonal to sh_degree. 0 disables.
+            int sb_lobes = 0;
+            float sb_params_lr = 0.001f;
             float opacity_reg = 0.01f;
             float scale_reg = 0.01f;
             float scale_reg_decay_power = -1.0f;
             float erank_reg = 0.0f;
             float dc_reg = 0.0f;
             float sh_rest_reg = 0.0f;
+            // Constrained Spherical Beta controls (diffuse extraction on 3DGUT): L1 penalty on
+            // lobe colors, minimum sharpness beta, activation iteration, and stripping lobes on export.
+            float sb_color_reg = 0.0f;
+            float sb_min_beta = 0.0f;
+            int sb_start_iter = 1500;
+            bool sb_strip_on_export = false;
+            float vis_opacity_entropy_reg = 0.0f;
+            float gut_vis_opacity_entropy_reg = 0.0f;
+            float sky_nullspace_reg = 0.0f;
+            float depth_coherence_reg = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -348,10 +363,6 @@ namespace lfs::core {
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path
-            // SkySH background (bg_mode == SkySH): per-direction colour B(dir) as degree-3 SH,
-            // initialised to the mean high-confidence sky colour and supervised only on sky pixels.
-            float sky_sh_lr = 1e-3f;       // Adam learning rate for the SH coefficients
-            bool sky_sh_rgb_gain = false;  // Optional per-frame RGB gain multiplying B(dir)
 
             // Bilateral grid parameters
             bool use_bilateral_grid = false;
@@ -366,7 +377,8 @@ namespace lfs::core {
             int exposure_correction_grid_start_iter = 1000;
 
             [[nodiscard]] bool bilateral_grid_active() const {
-                return use_bilateral_grid || use_exposure_correction;
+                return use_bilateral_grid ||
+                       (use_exposure_correction && exposure_correction_grid_start_iter >= 0);
             }
             [[nodiscard]] bool ppisp_active() const {
                 return use_ppisp || use_exposure_correction;
@@ -407,11 +419,6 @@ namespace lfs::core {
             float grow_fraction = 0.07f;
             size_t grow_until_iter = 15000;
             float opacity_decay = 0.004f;
-            // Multi-view error ranking (VCP-style). Protect keeps splats that carry window error
-            // from being retired/exchanged while growth can refill their slots.
-            bool mrnf_vcp_protect = false;
-            float mrnf_vcp_retire_weight = 0.15f;
-            float mrnf_vcp_exchange_weight = 0.4f;
             float scale_decay = 0.002f;
             float means_noise_weight = 50.0f;
             float bounds_percentile = 0.8f;
@@ -439,6 +446,12 @@ namespace lfs::core {
 
             // Noise guided splatting: a closed mesh whose interior opaque noise fills, re-coloured every step; empty: off
             std::string noise_infill_mesh = "";
+
+            // The trainer applies freeze_all_but_colors() once its iteration count is final. Set by session colors.
+            bool colors_only = false;
+            // After a run over two or more capture days, each day's colors are refit on the final geometry. A day that
+            // beats the main model on its held-out photos at 97.5 % confidence is written as sessions/<day>.ply.
+            bool session_colors = false;
 
             // POPSpa post-training sparsification
             bool enable_sparsity = false;
@@ -472,6 +485,10 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
+            // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
+            // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
+            // of the run and fits its grid over the last third. Call once the iteration count is final.
+            void freeze_all_but_colors();
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -552,6 +569,9 @@ namespace lfs::core {
             std::string images = "images";
             int resize_factor = -1;
             int test_every = 8;
+            // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
+            // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.
+            std::optional<std::chrono::local_days> capture_day;
             std::vector<std::string> timelapse_images = {};
             int timelapse_every = 50;
             int max_width = 3840;
@@ -723,6 +743,7 @@ namespace lfs::core {
 
             std::vector<int> disabled_camera_uids;
 
+            [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
             [[nodiscard]] std::string validate() const;
         };
 

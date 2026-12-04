@@ -85,6 +85,8 @@ namespace lfs::io {
     namespace ply_constants {
         constexpr int MAX_DC_COMPONENTS = 48;
         constexpr int MAX_REST_COMPONENTS = 135;
+        constexpr int MAX_SB_COMPONENTS =
+            SplatData::MAX_SB_LOBES * SplatData::SB_PARAMS_PER_LOBE;
         constexpr int COLOR_CHANNELS = 3;
         constexpr int POSITION_DIMS = 3;
         constexpr int SCALE_DIMS = 3;
@@ -123,6 +125,7 @@ namespace lfs::io {
         constexpr auto REST_PREFIX = "f_rest_"sv;
         constexpr auto SCALE_PREFIX = "scale_"sv;
         constexpr auto ROT_PREFIX = "rot_"sv;
+        constexpr auto SB_PREFIX = "sb_params_"sv;
     } // namespace ply_constants
 
     namespace {
@@ -243,7 +246,7 @@ namespace lfs::io {
         bool is_reserved_ply_vertex_property_name(const std::string_view name) {
             using namespace ply_constants;
 
-            return name == POS_X || name == POS_Y || name == POS_Z || name == "nx" || name == "ny" || name == "nz" || name == "red" || name == "green" || name == "blue" || name == OPACITY || name.starts_with(DC_PREFIX) || name.starts_with(REST_PREFIX) || name.starts_with(SCALE_PREFIX) || name.starts_with(ROT_PREFIX);
+            return name == POS_X || name == POS_Y || name == POS_Z || name == "nx" || name == "ny" || name == "nz" || name == "red" || name == "green" || name == "blue" || name == OPACITY || name.starts_with(DC_PREFIX) || name.starts_with(REST_PREFIX) || name.starts_with(SCALE_PREFIX) || name.starts_with(ROT_PREFIX) || name.starts_with(SB_PREFIX);
         }
 
         [[nodiscard]] std::string_view trim_ascii_whitespace(std::string_view value) {
@@ -441,11 +444,13 @@ namespace lfs::io {
         size_t rot_offsets[4] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
         size_t dc_offsets[ply_constants::MAX_DC_COMPONENTS];
         size_t rest_offsets[ply_constants::MAX_REST_COMPONENTS];
-        int dc_count = 0, rest_count = 0;
+        size_t sb_offsets[ply_constants::MAX_SB_COMPONENTS];
+        int dc_count = 0, rest_count = 0, sb_count = 0;
 
         FastPropertyLayout() {
             std::fill(std::begin(dc_offsets), std::end(dc_offsets), SIZE_MAX);
             std::fill(std::begin(rest_offsets), std::end(rest_offsets), SIZE_MAX);
+            std::fill(std::begin(sb_offsets), std::end(sb_offsets), SIZE_MAX);
         }
 
         [[nodiscard]] bool has_positions() const {
@@ -797,7 +802,8 @@ namespace lfs::io {
                     prop_name.starts_with(ply_constants::DC_PREFIX) ||
                     prop_name.starts_with(ply_constants::REST_PREFIX) ||
                     prop_name.starts_with(ply_constants::SCALE_PREFIX) ||
-                    prop_name.starts_with(ply_constants::ROT_PREFIX);
+                    prop_name.starts_with(ply_constants::ROT_PREFIX) ||
+                    prop_name.starts_with(ply_constants::SB_PREFIX);
                 if (gaussian_float_property && !is_float32_ply_type(type)) {
                     throw_ply_error(
                         lfs::ErrorCode::InvalidArgument,
@@ -866,6 +872,21 @@ namespace lfs::io {
                                 lfs::SmallFields{}.add("property_name", std::string(prop_name)));
                         }
                         layout.rot_offsets[idx] = layout.vertex_stride;
+                    } else if (prop_name.starts_with(ply_constants::SB_PREFIX)) {
+                        int idx = 0;
+                        if (!parse_property_index(prop_name, ply_constants::SB_PREFIX,
+                                                  ply_constants::MAX_SB_COMPONENTS, idx)) {
+                            throw_ply_error(
+                                lfs::ErrorCode::InvalidArgument,
+                                std::format("Invalid PLY Spherical Beta property '{}'", prop_name),
+                                lfs::SmallFields{}
+                                    .add("property_name", std::string(prop_name))
+                                    .add("max_exclusive", static_cast<std::int64_t>(
+                                                              ply_constants::MAX_SB_COMPONENTS)));
+                        }
+                        layout.sb_offsets[idx] = layout.vertex_stride;
+                        if (idx >= layout.sb_count)
+                            layout.sb_count = idx + 1;
                     }
                 }
 
@@ -1013,6 +1034,26 @@ namespace lfs::io {
                         .add("rest_count", static_cast<std::int64_t>(layout.rest_count)));
             }
         }
+        for (int i = 0; i < layout.sb_count; ++i) {
+            if (layout.sb_offsets[i] == SIZE_MAX) {
+                throw_ply_error(
+                    lfs::ErrorCode::InvalidArgument,
+                    std::format("PLY sb_params indices must be contiguous from zero "
+                                "(missing_index={}, sb_count={})",
+                                i, layout.sb_count),
+                    lfs::SmallFields{}
+                        .add("missing_index", static_cast<std::int64_t>(i))
+                        .add("sb_count", static_cast<std::int64_t>(layout.sb_count)));
+            }
+        }
+        if (layout.sb_count != 0 && layout.sb_count % SplatData::SB_PARAMS_PER_LOBE != 0) {
+            throw_ply_error(
+                lfs::ErrorCode::InvalidArgument,
+                std::format("PLY sb_params count must be divisible by {} parameters per lobe "
+                            "(sb_count={})",
+                            SplatData::SB_PARAMS_PER_LOBE, layout.sb_count),
+                lfs::SmallFields{}.add("sb_count", static_cast<std::int64_t>(layout.sb_count)));
+        }
         if (layout.dc_count != 0 && layout.dc_count % ply_constants::COLOR_CHANNELS != 0) {
             throw_ply_error(
                 lfs::ErrorCode::InvalidArgument,
@@ -1066,6 +1107,8 @@ namespace lfs::io {
             assert_offset(offset, "f_dc");
         for (const size_t offset : layout.rest_offsets)
             assert_offset(offset, "f_rest");
+        for (const size_t offset : layout.sb_offsets)
+            assert_offset(offset, "sb_params");
     }
 
     [[nodiscard]] PlyImportValidation validate_ply_vertex_payload(const char* vertex_data,
@@ -1140,6 +1183,9 @@ namespace lfs::io {
             }
             for (int coefficient = 0; coefficient < layout.rest_count; ++coefficient) {
                 (void)read_field(row, layout.rest_offsets[coefficient], invalid);
+            }
+            for (int coefficient = 0; coefficient < layout.sb_count; ++coefficient) {
+                (void)read_field(row, layout.sb_offsets[coefficient], invalid);
             }
 
             if (invalid) {
@@ -1552,6 +1598,30 @@ namespace lfs::io {
         });
     }
 
+    void extract_sb_params_to_host(const char* __restrict__ vertex_data,
+                                   const FastPropertyLayout& layout,
+                                   const std::span<const size_t> rows,
+                                   float* __restrict__ output) {
+        if (layout.sb_count == 0)
+            return;
+
+        const size_t stride = layout.vertex_stride;
+        const int sb_count = layout.sb_count;
+        const int sb_lobes = sb_count / SplatData::SB_PARAMS_PER_LOBE;
+
+        parallel_for_ply_rows(layout.vertex_count, rows, ply_constants::BLOCK_SIZE_SMALL, [=](const size_t output_row, const size_t source_row) {
+            const char* p = vertex_data + source_row * stride;
+            const size_t out_base = output_row * static_cast<size_t>(sb_count);
+            for (int c = 0; c < SplatData::SB_PARAMS_PER_LOBE; ++c) {
+                for (int l = 0; l < sb_lobes; ++l) {
+                    const int ply_idx = c * sb_lobes + l;
+                    output[out_base + static_cast<size_t>(l * SplatData::SB_PARAMS_PER_LOBE + c)] =
+                        read_unaligned_float32(p + layout.sb_offsets[ply_idx]);
+                }
+            }
+        });
+    }
+
     // Pageable, not value-initialized. Pinning ~1.5 GB via cudaHostAlloc cost
     // ~700 ms on this path — far more than async H->D overlap could recoup.
     struct HostBuffer {
@@ -1618,10 +1688,12 @@ namespace lfs::io {
         HostBuffer opacity;
         HostBuffer scaling;
         HostBuffer rotation;
+        HostBuffer sb_params;
 
         [[nodiscard]] bool valid() const {
             return !means.alloc_failed && !sh0.alloc_failed && !shN_swizzled.alloc_failed &&
-                   !opacity.alloc_failed && !scaling.alloc_failed && !rotation.alloc_failed;
+                   !opacity.alloc_failed && !scaling.alloc_failed && !rotation.alloc_failed &&
+                   !sb_params.alloc_failed;
         }
     };
 
@@ -1764,6 +1836,18 @@ namespace lfs::io {
                                     4u +
                                 component;
                             host.shN_swizzled.ptr[destination] = value;
+                        }
+
+                        if (layout.sb_count > 0) {
+                            const int sb_lobes = layout.sb_count / SplatData::SB_PARAMS_PER_LOBE;
+                            const size_t out_base = row_index * static_cast<size_t>(layout.sb_count);
+                            for (int c = 0; c < SplatData::SB_PARAMS_PER_LOBE; ++c) {
+                                for (int l = 0; l < sb_lobes; ++l) {
+                                    const int ply_idx = c * sb_lobes + l;
+                                    host.sb_params.ptr[out_base + static_cast<size_t>(l * SplatData::SB_PARAMS_PER_LOBE + c)] =
+                                        read_field(layout.sb_offsets[ply_idx]);
+                                }
+                            }
                         }
 
                         if (invalid) {
@@ -2024,6 +2108,12 @@ namespace lfs::io {
                         gaussian_count, 3, "SplatData.scaling")),
                     .rotation = HostBuffer(checked_float_count(
                         gaussian_count, 4, "SplatData.rotation")),
+                    .sb_params = HostBuffer(layout.sb_count > 0
+                                                ? checked_float_count(
+                                                      gaussian_count,
+                                                      static_cast<size_t>(layout.sb_count),
+                                                      "SplatData.sb_params")
+                                                : size_t{0}),
                 };
             };
 
@@ -2041,6 +2131,7 @@ namespace lfs::io {
                 note(staging.opacity, "opacity");
                 note(staging.scaling, "scaling");
                 note(staging.rotation, "rotation");
+                note(staging.sb_params, "sb_params");
                 return fields;
             };
 
@@ -2156,6 +2247,10 @@ namespace lfs::io {
                             });
                     });
                 }
+
+                if (layout.sb_count > 0) {
+                    extract_sb_params_to_host(vertex_data, layout, rows_to_load, host.sb_params.ptr);
+                }
             }
 
             std::vector<Diagnostic> warnings;
@@ -2240,6 +2335,14 @@ namespace lfs::io {
                 host_span(host.rotation), {N, 4}, options, "SplatData.rotation");
             Tensor opacity = allocate_float_tensor(
                 host_span(host.opacity), {N, 1}, options, "SplatData.opacity");
+            Tensor sb_params;
+            if (layout.sb_count > 0) {
+                sb_params = allocate_float_tensor(
+                    host_span(host.sb_params),
+                    {N, static_cast<size_t>(layout.sb_count)},
+                    options,
+                    "SplatData.sb_params");
+            }
 
             CudaUploadBatch uploads(lfs::core::getCurrentCUDAStream());
             uploads.enqueue(means, host_span(host.means), "SplatData.means");
@@ -2250,6 +2353,9 @@ namespace lfs::io {
             uploads.enqueue(scaling, host_span(host.scaling), "SplatData.scaling");
             uploads.enqueue(rotation, host_span(host.rotation), "SplatData.rotation");
             uploads.enqueue(opacity, host_span(host.opacity), "SplatData.opacity");
+            if (layout.sb_count > 0) {
+                uploads.enqueue(sb_params, host_span(host.sb_params), "SplatData.sb_params");
+            }
             uploads.wait();
             if (encode_shN_q16) {
                 encode_host_shN_to_q16(
@@ -2273,6 +2379,11 @@ namespace lfs::io {
                 SplatData::ShNLayout::Swizzled);
             if (encode_shN_q16) {
                 splat_data.set_active_sh_degree(sh_degree, std::move(shN_bounds));
+            }
+            if (layout.sb_count > 0) {
+                splat_data.set_sb_params(
+                    std::move(sb_params),
+                    layout.sb_count / SplatData::SB_PARAMS_PER_LOBE);
             }
 
             splat_data.set_tensor_allocator(options.splat_tensor_allocator);
@@ -3338,6 +3449,11 @@ namespace lfs::io {
                     const auto cols = static_cast<size_t>(t.size(1));
                     append_builtin_block(std::move(t), make_indexed_names("rot_", cols));
                 }
+                if (pc.sb_params.is_valid() && pc.sb_params.numel() > 0) {
+                    auto t = as_cpu_contiguous(pc.sb_params);
+                    const auto cols = static_cast<size_t>(t.size(1));
+                    append_builtin_block(std::move(t), make_indexed_names("sb_params_", cols));
+                }
                 extra_block_offset = float_blocks.size();
                 for (const auto& extra_attribute : extra_attributes) {
                     auto prepared = prepare_extra_attribute_block(extra_attribute, N, output_path);
@@ -3910,7 +4026,9 @@ namespace lfs::io {
                 return make_error(ErrorCode::CANCELLED, "Export cancelled by user", output_path);
 
             // Filter out deleted splats if deletion mask exists
-            Tensor means, sh0, shN, opacity, scaling, rotation;
+            Tensor means, sh0, shN, opacity, scaling, rotation, sb_params;
+            const bool has_sb = splat_data.has_spherical_beta();
+            const int sb_lobes = splat_data.get_sb_lobes();
 
             Tensor shN_ply_rest_cpu;
             {
@@ -3937,6 +4055,8 @@ namespace lfs::io {
                         scaling = splat_data.scaling_raw().index_select(0, keep_mask);
                     if (splat_data.rotation_raw().is_valid())
                         rotation = splat_data.rotation_raw().index_select(0, keep_mask);
+                    if (has_sb)
+                        sb_params = splat_data.sb_params_raw().index_select(0, keep_mask);
                 } else {
                     means = splat_data.means();
                     sh0 = splat_data.sh0();
@@ -3945,6 +4065,8 @@ namespace lfs::io {
                     opacity = splat_data.opacity_raw();
                     scaling = splat_data.scaling_raw();
                     rotation = splat_data.rotation_raw();
+                    if (has_sb)
+                        sb_params = splat_data.sb_params_raw();
                 }
             }
 
@@ -3988,6 +4110,15 @@ namespace lfs::io {
                 if (rotation.is_valid()) {
                     pc.rotation = normalize_rotation_cpu(pageable_host_copy(rotation));
                 }
+                if (has_sb && sb_params.is_valid() && sb_params.numel() > 0) {
+                    const int rows = static_cast<int>(sb_params.size(0));
+                    Tensor sb_channel_major = sb_params
+                                                  .reshape({rows, sb_lobes, SplatData::SB_PARAMS_PER_LOBE})
+                                                  .permute({0, 2, 1})
+                                                  .contiguous()
+                                                  .reshape({rows, sb_lobes * SplatData::SB_PARAMS_PER_LOBE});
+                    pc.sb_params = pageable_host_copy(sb_channel_major);
+                }
             }
             pc.attribute_names = get_ply_attribute_names(splat_data);
 
@@ -4028,6 +4159,8 @@ namespace lfs::io {
             add_indexed_attrs("scale_", splat_data.scaling_raw().shape()[1]);
         if (splat_data.rotation_raw().is_valid())
             add_indexed_attrs("rot_", splat_data.rotation_raw().shape()[1]);
+        if (splat_data.has_spherical_beta())
+            add_indexed_attrs("sb_params_", splat_data.sb_params_raw().shape()[1]);
 
         return attrs;
     }
@@ -4113,6 +4246,8 @@ namespace lfs::io {
                 floats_per_vertex += 3;
             if (prepared_point_cloud.rotation.is_valid())
                 floats_per_vertex += 4;
+            if (prepared_point_cloud.sb_params.is_valid())
+                floats_per_vertex += static_cast<size_t>(prepared_point_cloud.sb_params.size(1));
             for (const auto& extra_attribute : options.extra_attributes) {
                 if (!extra_attribute.values.is_valid() || extra_attribute.values.numel() == 0)
                     continue;

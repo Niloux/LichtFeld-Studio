@@ -19,6 +19,7 @@
 #include "core/services.hpp"
 #include "core/shareable_allocation_limit.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "gui/gui_manager.hpp"
@@ -30,6 +31,7 @@
 #include "training/rasterization/fast_rasterizer.hpp"
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
+#include "training/session_colors.hpp"
 #include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/app_store.hpp"
@@ -697,12 +699,13 @@ namespace lfs::vis {
             ++exportable_densify_barrier_depth_;
             return true;
         }
-        // Device-sync under render_mutex exclusive + waitForModelReaders.
-        // Full cuda-only↔Vulkan rebind is reserved for capacity grow (physical
-        // remap). Generation-checked bind handles protect FastGS and Adam
-        // readers from stale pointers during densification.
-        if (const cudaError_t err = cudaDeviceSynchronize(); err != cudaSuccess) {
-            LOG_ERROR("cudaDeviceSynchronize before densify exportable barrier failed: {} ({})",
+        // Stream-sync under render_mutex exclusive + waitForModelReaders.
+        // All prior training writes and viewer release waits are ordered on
+        // the trainer stream, so syncing this stream avoids stalling unrelated
+        // decode/sidecar streams on every refine step.
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            LOG_ERROR("cudaStreamSynchronize before densify exportable barrier failed: {} ({})",
                       cudaGetErrorName(err),
                       cudaGetErrorString(err));
             return false;
@@ -719,8 +722,9 @@ namespace lfs::vis {
         if (exportable_densify_barrier_depth_ > 0) {
             return true;
         }
-        if (const cudaError_t err = cudaDeviceSynchronize(); err != cudaSuccess) {
-            LOG_ERROR("cudaDeviceSynchronize after densify exportable barrier failed: {} ({})",
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            LOG_ERROR("cudaStreamSynchronize after densify exportable barrier failed: {} ({})",
                       cudaGetErrorName(err),
                       cudaGetErrorString(err));
             return false;
@@ -1196,6 +1200,14 @@ namespace lfs::vis {
     bool TrainerManager::clearTrainer() {
         LOG_DEBUG("Clearing trainer");
 
+        // A save hook running on this thread, as lf.clear_scene() from one does, cannot
+        // release the trainer it runs for: refused before anything changes. With a training
+        // thread, the stop below waits for that thread, and so for any hook it is running.
+        if (trainer_ && !hasLiveTrainingThread() && trainer_->is_running_save_hooks()) {
+            LOG_ERROR("Trainer clear refused: its save hooks are running");
+            return false;
+        }
+
         const auto state = state_machine_.getState();
         if (state == TrainingState::Running || state == TrainingState::Paused) {
             LOG_INFO("Stopping active training before clearing");
@@ -1632,6 +1644,9 @@ namespace lfs::vis {
                 // Initialization has applied the editable parameters and the
                 // worker is still behind this handoff's gate.
                 if (!stop_token.stop_requested() && !trainer_->has_stopped()) {
+                    if (scene_) {
+                        (void)scene_->syncCameraAssetPaths(true, /*transient=*/true);
+                    }
                     notifyUnusedCameraMasks();
                 }
                 if (state_machine_.getState() == TrainingState::Starting &&
@@ -1692,6 +1707,10 @@ namespace lfs::vis {
 
         if (trainer_) {
             trainer_->request_pause();
+            // A day of per-day colors is detached, so the panel hears its pause from here.
+            if (lfs::training::CommandCenter::instance().control_session_colors(
+                    lfs::training::CommandCenter::SessionControl::Pause))
+                dispatchTrainingPaused(getCurrentIteration());
             if (getState() == TrainingState::Starting) {
                 initialization_pause_requested_.store(true, std::memory_order_release);
                 LOG_INFO("Training pause requested during initialization");
@@ -1736,6 +1755,8 @@ namespace lfs::vis {
         if (!need_thread) {
             notifyUnusedCameraMasks();
             trainer_->request_resume();
+            lfs::training::CommandCenter::instance().control_session_colors(
+                lfs::training::CommandCenter::SessionControl::Resume);
         }
 
         training_start_time_ = std::chrono::steady_clock::now();
@@ -2697,7 +2718,9 @@ namespace lfs::vis {
             },
             [this, stop_token]() -> lfs::Result<void> {
                 LOG_DEBUG("Starting trainer->train() with stop token");
-                return trainer_->train(stop_token);
+                if (auto trained = trainer_->train(stop_token); !trained || stop_token.stop_requested())
+                    return trained;
+                return refitSessionColors(stop_token);
             },
             [this](lfs::Result<void>&& result) {
                 if (result) {
@@ -2716,6 +2739,36 @@ namespace lfs::vis {
             });
 
         release_training_thread_local_cuda_caches();
+    }
+
+    lfs::Status TrainerManager::refitSessionColors(const std::stop_token stop_token) {
+        auto prepared = lfs::training::prepare_session_colors(*trainer_, trainer_->getParams());
+        if (!prepared)
+            return lfs::Status::failure(std::move(prepared.error()));
+        if (!*prepared)
+            return {};
+        auto* const gui_manager = viewer_ ? viewer_->getGuiManager() : nullptr;
+        auto refit = lfs::training::run_session_colors_beside(
+            *trainer_, **prepared, stop_token,
+            [this, gui_manager](const lfs::training::SessionRefit& refit, const size_t day, const size_t days) {
+                if (isPaused() && lfs::training::CommandCenter::instance().control_session_colors(
+                                      lfs::training::CommandCenter::SessionControl::Pause))
+                    dispatchTrainingPaused(getCurrentIteration());
+                if (!gui_manager)
+                    return;
+                const auto date = lfs::training::format_capture_day(refit.day);
+                gui_manager->enqueueToast({
+                    .title = LOC("window.training"),
+                    .message = std::vformat(LOC("toast.session_colors_day"), std::make_format_args(day, days, date)),
+                    .level = gui::ErrorNoticeLevel::Info,
+                    .fingerprint = 0x4c4653534e434c00ULL + day,
+                });
+            });
+        if (!refit && refit.error().code() == lfs::ErrorCode::Cancelled) {
+            LOG_WARN("{}; the main outputs are complete", lfs::format_for_developer(refit.error()));
+            return {};
+        }
+        return refit;
     }
 
     void TrainerManager::handleTrainingComplete(const bool success, const std::string& error,

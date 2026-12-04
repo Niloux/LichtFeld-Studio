@@ -1007,8 +1007,8 @@ namespace lfs::training::kernels {
         constexpr float kMetricHuberDelta = 0.05f;
         constexpr float kMetricGradHuberDelta = 0.03f;
         constexpr float kMetricMedianMinAlpha = 0.5f;
-        constexpr float kFreeSpaceAbsMarginM = 0.06f;
-        constexpr float kFreeSpaceRelMargin = 0.04f;
+        constexpr float kFreeSpaceAbsMarginM = 0.10f;
+        constexpr float kFreeSpaceRelMargin = 0.06f;
         constexpr float kFreeSpaceMinLimitM = 0.15f;
 
         __device__ __forceinline__ float deadband_huber_val(
@@ -1319,6 +1319,7 @@ namespace lfs::training::kernels {
         __global__ void build_free_space_map_kernel(
             const float* __restrict__ target_depth,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ median_depth,
             float* __restrict__ free_space_limit_out,
             float* __restrict__ free_space_weight_out,
             const int width,
@@ -1358,9 +1359,24 @@ namespace lfs::training::kernels {
                     }
                 }
                 if (all_valid) {
-                    float d_free = d_min - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_min);
+                    float d_ref = d_min;
+                    float ray_len = 1.0f;
                     if constexpr (HasRayGrid) {
-                        const float ray_len = ray_grid.ray_length(x, y);
+                        ray_len = ray_grid.ray_length(x, y);
+                    }
+                    if (median_depth) {
+                        float d_med = median_depth[idx];
+                        if (d_med > kFreeSpaceMinLimitM && isfinite(d_med)) {
+                            if constexpr (HasRayGrid) {
+                                if (ray_len > 0.0f) {
+                                    d_med *= ray_len;
+                                }
+                            }
+                            d_ref = fminf(d_ref, d_med);
+                        }
+                    }
+                    float d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+                    if constexpr (HasRayGrid) {
                         if (ray_len > 0.0f) {
                             d_free /= ray_len;
                         }
@@ -1548,7 +1564,8 @@ namespace lfs::training::kernels {
         float* free_space_weight_out,
         cudaStream_t stream,
         const float* pixel_weight,
-        const DepthRayGrid* ray_grid) {
+        const DepthRayGrid* ray_grid,
+        const float* median_depth) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1560,21 +1577,21 @@ namespace lfs::training::kernels {
         if (pixel_weight) {
             if (ray_grid) {
                 build_free_space_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, pixel_weight, free_space_limit_out, free_space_weight_out,
+                    target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             } else {
                 build_free_space_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, pixel_weight, free_space_limit_out, free_space_weight_out,
+                    target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             }
         } else {
             if (ray_grid) {
                 build_free_space_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, nullptr, free_space_limit_out, free_space_weight_out,
+                    target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             } else {
                 build_free_space_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, nullptr, free_space_limit_out, free_space_weight_out,
+                    target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             }
         }

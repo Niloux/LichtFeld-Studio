@@ -105,6 +105,7 @@ namespace lfs::training {
             lfs::core::Camera& camera,
             const MetricsMaskLoadConfig& config) {
             const bool sai = is_segment_and_ignore(config.mask_mode);
+            const bool cached_before = camera.has_cached_mask();
             auto mask = camera.load_and_get_mask(
                 config.resize_factor,
                 config.max_width,
@@ -112,6 +113,9 @@ namespace lfs::training {
                 config.mask_threshold,
                 !sai,
                 config.apply_undistortion);
+            // The caller holds its own reference, so a mask cached only for this load does not stay on the camera.
+            if (!cached_before)
+                camera.release_cached_mask();
             return finish_keep_mask(std::move(mask), sai);
         }
 

@@ -48,6 +48,12 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--strategy", "strategy", String, false, "; legacy aliases: mnrf, lfs"},
             OptimizationCliBinding{"--sh-degree", "sh_degree", Integer},
             OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", Integer},
+            OptimizationCliBinding{"--sb-lobes", "sb_lobes", Integer, false, " [0-8]; uses the gsplat rasterizer (--gut)"},
+            OptimizationCliBinding{"--sb-params-lr", "sb_params_lr", Float},
+            OptimizationCliBinding{"--sb-color-reg", "sb_color_reg", Float},
+            OptimizationCliBinding{"--sb-min-beta", "sb_min_beta", Float},
+            OptimizationCliBinding{"--sb-start-iter", "sb_start_iter", Integer},
+            OptimizationCliBinding{"--sb-strip-on-export", "sb_strip_on_export", Bool},
             OptimizationCliBinding{"--morton-reorder-interval", "morton_reorder_interval", Integer},
             OptimizationCliBinding{"--max-cap", "max_cap", Integer},
             OptimizationCliBinding{"--min-opacity", "min_opacity", Float},
@@ -60,6 +66,8 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--gradient-loss-weight", "gradient_loss_weight", Float},
             OptimizationCliBinding{"--densify-structure-weight", "densify_structure_weight", Float},
             OptimizationCliBinding{"--color-variance-weight", "color_variance_weight", Float},
+            OptimizationCliBinding{"--gut-vis-opacity-entropy-reg", "gut_vis_opacity_entropy_reg", Float, false,
+                                   "; GUT MRNF with pixel-error densification, 0 disables (default)"},
             OptimizationCliBinding{"--color-variance-warmup-iters", "color_variance_warmup_iters", Integer},
             OptimizationCliBinding{"--opacity-decay-rendered-only", "opacity_decay_rendered_only", Bool},
             OptimizationCliBinding{"--no-opacity-decay-rendered-only", "opacity_decay_rendered_only", Bool, true},
@@ -71,9 +79,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
-                                   "; values: solidcolor, modulation, image, random, sky_sh", "solid_color", "solidcolor"},
-            OptimizationCliBinding{"--sky-sh-lr", "sky_sh_lr", Float},
-            OptimizationCliBinding{"--sky-sh-rgb-gain", "sky_sh_rgb_gain", Bool},
+                                   "; values: solidcolor, modulation, image, random, skybox", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", Float},
@@ -113,6 +119,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--eval", "enable_eval", Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", Bool, true},
+            OptimizationCliBinding{"--session-colors", "session_colors", Bool},
             OptimizationCliBinding{"--eval-all", "eval_all", Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", Bool},
             OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", Bool},
@@ -371,8 +378,8 @@ namespace {
             return BackgroundMode::Image;
         if (mode == "random")
             return BackgroundMode::Random;
-        if (mode == "sky_sh" || mode == "sky-sh")
-            return BackgroundMode::SkySH;
+        if (mode == "skybox")
+            return BackgroundMode::Skybox;
         return std::nullopt;
     }
 
@@ -825,6 +832,12 @@ namespace {
             ::args::ValueFlag<std::string> strategy(training_group, "strategy", lfs::core::args::optimization_cli_help("--strategy"), {"strategy"});
             ::args::ValueFlag<int> sh_degree(training_group, "sh_degree", lfs::core::args::optimization_cli_help("--sh-degree"), {"sh-degree"});
             ::args::ValueFlag<int> sh_degree_interval(training_group, "sh_degree_interval", lfs::core::args::optimization_cli_help("--sh-degree-interval"), {"sh-degree-interval"});
+            ::args::ValueFlag<int> sb_lobes(training_group, "sb_lobes", lfs::core::args::optimization_cli_help("--sb-lobes"), {"sb-lobes"});
+            ::args::ValueFlag<float> sb_params_lr(training_group, "sb_params_lr", lfs::core::args::optimization_cli_help("--sb-params-lr"), {"sb-params-lr"});
+            ::args::ValueFlag<float> sb_color_reg(training_group, "sb_color_reg", lfs::core::args::optimization_cli_help("--sb-color-reg"), {"sb-color-reg"});
+            ::args::ValueFlag<float> sb_min_beta(training_group, "sb_min_beta", lfs::core::args::optimization_cli_help("--sb-min-beta"), {"sb-min-beta"});
+            ::args::ValueFlag<int> sb_start_iter(training_group, "sb_start_iter", lfs::core::args::optimization_cli_help("--sb-start-iter"), {"sb-start-iter"});
+            ::args::Flag sb_strip_on_export(training_group, "sb_strip_on_export", lfs::core::args::optimization_cli_help("--sb-strip-on-export"), {"sb-strip-on-export"});
             ::args::ValueFlag<int> morton_reorder_interval(training_group, "morton_reorder_interval", lfs::core::args::optimization_cli_help("--morton-reorder-interval"), {"morton-reorder-interval"});
             ::args::ValueFlag<int> max_cap(training_group, "max_cap", lfs::core::args::optimization_cli_help("--max-cap"), {"max-cap"});
             ::args::ValueFlag<float> min_opacity(training_group, "min_opacity", lfs::core::args::optimization_cli_help("--min-opacity"), {"min-opacity"});
@@ -855,6 +868,10 @@ namespace {
                     {"ssim_cs", lfs::core::param::DensifyErrorMap::SsimCs}});
             ::args::ValueFlag<float> max_screen_share(training_group, "max_screen_share", lfs::core::args::optimization_cli_help("--max-screen-share"), {"max-screen-share"});
             ::args::ValueFlag<float> screen_share_penalty(training_group, "screen_share_penalty", lfs::core::args::optimization_cli_help("--screen-share-penalty"), {"screen-share-penalty"});
+            ::args::ValueFlag<float> vis_opacity_entropy_reg(training_group, "weight", "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)", {"vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> gut_vis_opacity_entropy_reg(training_group, "weight", lfs::core::args::optimization_cli_help("--gut-vis-opacity-entropy-reg"), {"gut-vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> sky_nullspace_reg(training_group, "weight", "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)", {"sky-nullspace-reg"});
+            ::args::ValueFlag<float> depth_coherence_reg(training_group, "weight", "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)", {"depth-coherence-reg"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
@@ -988,6 +1005,7 @@ namespace {
             ::args::Flag no_save_eval_images(output_group, "no_save_eval_images", "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)", {"no-save-eval-images"});
             ::args::Flag keep_all_checkpoints(output_group, "enabled", lfs::core::args::optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
             ::args::Flag no_keep_all_checkpoints(output_group, "disabled", "Replace the checkpoint superseded by each new training save, preserving existing history. Overrides the saved project setting.", {"no-keep-all-checkpoints"});
+            ::args::Flag session_colors(output_group, "session_colors", lfs::core::args::optimization_cli_help("--session-colors"), {"session-colors"});
             ::args::ValueFlagList<std::string> timelapse_images(output_group, "timelapse_images", "Image filenames to render timelapse images for", {"timelapse-images"});
             ::args::ValueFlag<int> timelapse_every(output_group, "timelapse_every", "Render timelapse image every N iterations (default: 50)", {"timelapse-every"});
             ::args::ValueFlagList<std::string> save_project_at_iteration(
@@ -1546,6 +1564,24 @@ namespace {
                     return std::unexpected("ERROR: --sh-degree must be 0, 1, 2, or 3");
                 }
             }
+            if (sb_lobes) {
+                const int lobes = ::args::get(sb_lobes);
+                if (lobes < 0 || lobes > 8) {
+                    return std::unexpected("ERROR: --sb-lobes must be between 0 and 8 (0 disables Spherical Beta)");
+                }
+            }
+            if (sb_params_lr && (!std::isfinite(::args::get(sb_params_lr)) || ::args::get(sb_params_lr) < 0.0f)) {
+                return std::unexpected("ERROR: --sb-params-lr must be finite and >= 0");
+            }
+            if (sb_color_reg && (!std::isfinite(::args::get(sb_color_reg)) || ::args::get(sb_color_reg) < 0.0f)) {
+                return std::unexpected("ERROR: --sb-color-reg must be finite and >= 0");
+            }
+            if (sb_min_beta && (!std::isfinite(::args::get(sb_min_beta)) || ::args::get(sb_min_beta) < -4.0f || ::args::get(sb_min_beta) > 4.0f)) {
+                return std::unexpected("ERROR: --sb-min-beta must be finite and within [-4, 4]");
+            }
+            if (sb_start_iter && ::args::get(sb_start_iter) < 0) {
+                return std::unexpected("ERROR: --sb-start-iter must be >= 0");
+            }
 
             if (ppisp_holdout_appearance &&
                 !lfs::core::param::ppisp_holdout_appearance_from_string(::args::get(ppisp_holdout_appearance)))
@@ -1580,7 +1616,7 @@ namespace {
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or sky_sh");
+                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or skybox");
                 }
             }
 
@@ -1671,6 +1707,12 @@ namespace {
                                         sh_degree_interval_val = cli_option_present({"--sh-degree-interval"}) ? std::optional<int>(::args::get(sh_degree_interval)) : std::optional<int>(),
                                         morton_reorder_interval_val = cli_option_present({"--morton-reorder-interval"}) ? std::optional<int>(::args::get(morton_reorder_interval)) : std::optional<int>(),
                                         sh_degree_val = cli_option_present({"--sh-degree"}) ? std::optional<int>(::args::get(sh_degree)) : std::optional<int>(),
+                                        sb_lobes_val = cli_option_present({"--sb-lobes"}) ? std::optional<int>(::args::get(sb_lobes)) : std::optional<int>(),
+                                        sb_params_lr_val = cli_option_present({"--sb-params-lr"}) ? std::optional<float>(::args::get(sb_params_lr)) : std::optional<float>(),
+                                        sb_color_reg_val = cli_option_present({"--sb-color-reg"}) ? std::optional<float>(::args::get(sb_color_reg)) : std::optional<float>(),
+                                        sb_min_beta_val = cli_option_present({"--sb-min-beta"}) ? std::optional<float>(::args::get(sb_min_beta)) : std::optional<float>(),
+                                        sb_start_iter_val = cli_option_present({"--sb-start-iter"}) ? std::optional<int>(::args::get(sb_start_iter)) : std::optional<int>(),
+                                        sb_strip_on_export_flag = bool(sb_strip_on_export),
                                         min_opacity_val = cli_option_present({"--min-opacity"}) ? std::optional<float>(::args::get(min_opacity)) : std::optional<float>(),
                                         eval_mask_opacity_val = cli_option_present({"--eval-mask-opacity"}) ? std::optional<float>(::args::get(eval_mask_opacity)) : std::optional<float>(),
                                         cropbox_lr_scale_val = cli_option_present({"--cropbox-lr-scale"}) ? std::optional<float>(::args::get(cropbox_lr_scale)) : std::optional<float>(),
@@ -1742,6 +1784,7 @@ namespace {
                                         no_save_eval_images_flag = bool(no_save_eval_images),
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
+                                        session_colors_flag = bool(session_colors),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -1765,6 +1808,18 @@ namespace {
                                         screen_share_penalty_val = cli_option_present({"--screen-share-penalty"})
                                                                        ? std::optional<float>(::args::get(screen_share_penalty))
                                                                        : std::optional<float>(),
+                                        vis_opacity_entropy_reg_val = cli_option_present({"--vis-opacity-entropy-reg"})
+                                                                          ? std::optional<float>(::args::get(vis_opacity_entropy_reg))
+                                                                          : std::optional<float>(),
+                                        gut_vis_opacity_entropy_reg_val = cli_option_present({"--gut-vis-opacity-entropy-reg"})
+                                                                              ? std::optional<float>(::args::get(gut_vis_opacity_entropy_reg))
+                                                                              : std::optional<float>(),
+                                        sky_nullspace_reg_val = cli_option_present({"--sky-nullspace-reg"})
+                                                                    ? std::optional<float>(::args::get(sky_nullspace_reg))
+                                                                    : std::optional<float>(),
+                                        depth_coherence_reg_val = cli_option_present({"--depth-coherence-reg"})
+                                                                      ? std::optional<float>(::args::get(depth_coherence_reg))
+                                                                      : std::optional<float>(),
                                         no_edge_map_flag = bool(no_edge_map),
                                         eval_steps_val = std::move(eval_steps_val),
                                         freeze_lr_scale_val = cli_option_present({"--freeze-lr-scale"}) ? std::optional<float>(::args::get(freeze_lr_scale)) : std::optional<float>(),
@@ -1866,6 +1921,12 @@ namespace {
                     opt.morton_reorder_interval = static_cast<size_t>(*morton_reorder_interval_val);
                 }
                 setVal(sh_degree_val, opt.sh_degree);
+                setVal(sb_lobes_val, opt.sb_lobes);
+                setVal(sb_params_lr_val, opt.sb_params_lr);
+                setVal(sb_color_reg_val, opt.sb_color_reg);
+                setVal(sb_min_beta_val, opt.sb_min_beta);
+                setVal(sb_start_iter_val, opt.sb_start_iter);
+                setFlag(sb_strip_on_export_flag, opt.sb_strip_on_export);
                 setVal(min_opacity_val, opt.min_opacity);
                 setVal(cropbox_lr_scale_val, opt.cropbox_lr_scale);
                 setVal(cropbox_loss_weight_val, opt.cropbox_loss_weight);
@@ -1944,6 +2005,7 @@ namespace {
                     opt.keep_all_checkpoints = true;
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
+                setFlag(session_colors_flag, opt.session_colors);
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -1964,6 +2026,10 @@ namespace {
                 setVal(densify_error_map_val, opt.densify_error_map);
                 setVal(max_screen_share_val, opt.max_screen_share);
                 setVal(screen_share_penalty_val, opt.screen_share_penalty);
+                setVal(vis_opacity_entropy_reg_val, opt.vis_opacity_entropy_reg);
+                setVal(gut_vis_opacity_entropy_reg_val, opt.gut_vis_opacity_entropy_reg);
+                setVal(sky_nullspace_reg_val, opt.sky_nullspace_reg);
+                setVal(depth_coherence_reg_val, opt.depth_coherence_reg);
                 if (no_edge_map_flag)
                     opt.use_edge_map = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
@@ -2024,11 +2090,18 @@ namespace {
                 note_opt("densify_structure_weight", densify_structure_weight_val.has_value());
                 note_opt("color_variance_weight", color_variance_weight_val.has_value());
                 note_opt("color_variance_warmup_iters", color_variance_warmup_iters_val.has_value());
+                note_opt("gut_vis_opacity_entropy_reg", gut_vis_opacity_entropy_reg_val.has_value());
                 note_opt("opacity_decay_rendered_only", opacity_decay_rendered_only_flag || no_opacity_decay_rendered_only_flag);
                 note_opt("steps_scaler", steps_scaler_val.has_value());
                 note_opt("sh_degree_interval", sh_degree_interval_val.has_value());
                 note_opt("morton_reorder_interval", morton_reorder_interval_val.has_value());
                 note_opt("sh_degree", sh_degree_val.has_value());
+                note_opt("sb_lobes", sb_lobes_val.has_value());
+                note_opt("sb_params_lr", sb_params_lr_val.has_value());
+                note_opt("sb_color_reg", sb_color_reg_val.has_value());
+                note_opt("sb_min_beta", sb_min_beta_val.has_value());
+                note_opt("sb_start_iter", sb_start_iter_val.has_value());
+                note_opt("sb_strip_on_export", sb_strip_on_export_flag);
                 note_opt("min_opacity", min_opacity_val.has_value());
                 note_opt("cropbox_lr_scale", cropbox_lr_scale_val.has_value());
                 note_opt("cropbox_loss_weight", cropbox_loss_weight_val.has_value());
@@ -2071,6 +2144,7 @@ namespace {
                 note_opt("debug_python_port", debug_python_port_val.has_value());
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
+                note_opt("session_colors", session_colors_flag);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
@@ -2333,6 +2407,18 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
         return std::unexpected("ERROR: " + *error);
     if (auto error = validate_cli_nonnegative("--normal-flatten-weight", "normal_flatten_weight",
                                               params->optimization.normal_flatten_weight))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",
+                                              params->optimization.vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--gut-vis-opacity-entropy-reg", "gut_vis_opacity_entropy_reg",
+                                              params->optimization.gut_vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
+                                              params->optimization.sky_nullspace_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
+                                              params->optimization.depth_coherence_reg))
         return std::unexpected("ERROR: " + *error);
     if (flag_given("--max-screen-share") &&
         (!std::isfinite(params->optimization.max_screen_share) ||

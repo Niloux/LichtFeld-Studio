@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cuda_runtime_api.h>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -45,6 +46,9 @@ namespace lfs::training {
         // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
         // the first step. A property of the strategy, not stored in checkpoints.
         bool sh_warmup = true;
+
+        // Colors-only runs: positions, scales, rotations and opacities hold no moments and take no step.
+        bool fixed_geometry = false;
     };
 
     struct AdamParamState {
@@ -76,7 +80,8 @@ namespace lfs::training {
         ShN,
         Scaling,
         Rotation,
-        Opacity
+        Opacity,
+        SbParams
     };
 
     struct FastGSFusedAdamParam {
@@ -150,6 +155,10 @@ namespace lfs::training {
     public:
         explicit AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config);
 
+        // Extra headroom learned from memory pressure over this optimizer's lifetime.
+        void raise_vram_growth_reserve(size_t bytes);
+        [[nodiscard]] size_t vram_growth_reserve() const { return vram_growth_reserve_.load(std::memory_order_relaxed); }
+
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);
         void flush_lazy_steps();
@@ -167,6 +176,14 @@ namespace lfs::training {
         bool step_gut_fused_shN(int iteration, const float* v_colors, const float* dirs,
                                 int color_stride, cudaStream_t stream);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
+        void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f) noexcept {
+            sb_start_iter_ = start_iter;
+            sb_min_beta_ = min_beta;
+            sb_color_reg_ = color_reg;
+        }
+        [[nodiscard]] int sb_start_iter() const noexcept { return sb_start_iter_; }
+        [[nodiscard]] float sb_min_beta() const noexcept { return sb_min_beta_; }
+        [[nodiscard]] float sb_color_reg() const noexcept { return sb_color_reg_; }
         void set_crop_damping_mask(lfs::core::Tensor mask);
         // Rows whose refine, sampling and keep scores are scaled by cropbox_lr_scale.
         void set_crop_score_mask(lfs::core::Tensor mask);
@@ -227,9 +244,10 @@ namespace lfs::training {
             return (it != config_.param_lrs.end()) ? it->second : static_cast<double>(config_.lr);
         }
 
-        static constexpr std::array<ParamType, 6> all_param_types() {
+        static constexpr std::array<ParamType, 7> all_param_types() {
             return {ParamType::Means, ParamType::Sh0, ParamType::ShN,
-                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+                    ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
+                    ParamType::SbParams};
         }
 
         // MCMC operations (atomically update params + optimizer state)
@@ -260,6 +278,13 @@ namespace lfs::training {
         void deserialize(std::istream& is);
         void adopt_checkpoint_state(AdamOptimizer& loaded) noexcept;
         void reserve_capacity(size_t capacity);
+        // A finished run keeps its moments for a later project save, but nothing reads them on the device until
+        // then: the moments move and come back byte for byte, and the transient gradients are dropped. Returns the
+        // bytes moved. A failure part way leaves each moment whole on one device or the other.
+        size_t move_moments_to(lfs::core::Device device);
+        [[nodiscard]] bool moments_on_host() const noexcept;
+        // Makes the next moves to `to` fail after this many moments, as an allocation that fails there would.
+        static void fail_moment_moves_for_testing(lfs::core::Device to, std::optional<size_t> after_moments);
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
@@ -272,7 +297,12 @@ namespace lfs::training {
         static void reset_slow_path_grow_count() noexcept;
 
     private:
+        [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
+            return config_.fixed_geometry &&
+                   type != ParamType::Sh0 && type != ParamType::ShN && type != ParamType::SbParams;
+        }
         static void note_slow_path_grow(const char* site, const std::string& name);
+        std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
         lfs::core::SplatData& splat_data_;
         std::unordered_map<std::string, AdamParamState> states_;
@@ -308,6 +338,9 @@ namespace lfs::training {
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;
         GutRegularizationConfig gut_reg_{};
+        int sb_start_iter_ = 0;
+        float sb_min_beta_ = 0.0f;
+        float sb_color_reg_ = 0.0f;
         // Per-primitive [N, 2] uint8 storage holding uint16_t last-update step
         // for exact closed-form lazy Adam catch-up on sparse updates.
         lfs::core::Tensor lazy_last_step_;

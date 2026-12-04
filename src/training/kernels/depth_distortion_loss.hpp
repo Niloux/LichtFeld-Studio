@@ -21,9 +21,9 @@ namespace lfs::training::kernels {
     constexpr float kDepthDistortionEdgeRelJump = 0.035f;
     constexpr float kDepthDistortionMinTargetCode = 0.018f;
 
-    // Penalizes dimensionless relative depth variance along each ray with smooth saturation
-    // (avoiding hard cutoffs on wide multi-layer separations), optionally combined with
-    // log(mean_depth) vs log(median_depth) consistency and target-depth edge masking.
+    // Penalizes dimensionless relative depth variance (stop-grad expected-depth normalization)
+    // along each ray with smooth saturation (avoiding hard cutoffs on wide multi-layer separations),
+    // optionally combined with log(mean_depth) vs log(median_depth) consistency and target-depth edge masking.
     void launch_depth_distortion_loss(
         const float* rendered_depth_accum,    // [H*W] accumulated depth
         const float* rendered_depth_sq_accum, // [H*W] accumulated squared depth

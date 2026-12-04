@@ -74,6 +74,7 @@ namespace lfs::training {
         lfs::core::Tensor opacities;           // [N]
         lfs::core::Tensor sh0;                 // [N, 1, 3]
         lfs::core::Tensor shN;                 // Resident FP32 or q16 SH-rest buffer
+        lfs::core::Tensor sb_params;           // [N, sb_lobes * 6] optional
         lfs::core::Tensor bg_color;            // [3] or [C, 3]
 
         // Camera pointers (kept alive by K_tensor)
@@ -106,6 +107,8 @@ namespace lfs::training {
         // Settings
         uint32_t sh_degree = 0;
         uint32_t sh_layout_degree = 0;
+        uint32_t sb_lobes = 0;
+        bool sb_active = false;
         uint32_t image_width = 0;
         uint32_t image_height = 0;
         uint32_t tile_size = 0;
@@ -163,7 +166,8 @@ namespace lfs::training {
         // weight > 0 are not rasterized and stay background with zero alpha.
         const lfs::core::Tensor& pixel_weights = {},
         float* median_depth = nullptr,
-        uint32_t cull_margin = 8);
+        uint32_t cull_margin = 8,
+        bool enable_sb = true);
 
     struct GsplatColorVarianceLoss {
         lfs::core::Tensor loss;
@@ -206,10 +210,13 @@ namespace lfs::training {
         float scaling_modifier = 1.0f,
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
-        bool use_gut = false) {
+        bool use_gut = false,
+        bool enable_sb = true,
+        const lfs::core::Tensor& bg_image = {}) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
-            scaling_modifier, mip_filter, render_mode, use_gut);
+            scaling_modifier, mip_filter, render_mode, use_gut,
+            bg_image, {}, nullptr, 8, enable_sb);
         if (!result) {
             throw std::runtime_error(result.error());
         }
@@ -232,7 +239,9 @@ namespace lfs::training {
         float scaling_modifier = 1.0f,
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
-        bool use_gut = false) {
+        bool use_gut = false,
+        bool enable_sb = true,
+        const lfs::core::Tensor& bg_image = {}) {
         return gsplat_rasterize(
             const_cast<lfs::core::Camera&>(viewpoint_camera),
             gaussian_model,
@@ -240,7 +249,9 @@ namespace lfs::training {
             scaling_modifier,
             mip_filter,
             render_mode,
-            use_gut);
+            use_gut,
+            enable_sb,
+            bg_image);
     }
 
 } // namespace lfs::training

@@ -80,7 +80,8 @@ namespace fast_lfs::rasterization {
         float* edge_score_out,
         cudaStream_t stream,
         const ColorVarianceLoss& color_variance = {},
-        bool edge_weight_fp16 = false);
+        bool edge_weight_fp16 = false,
+        const DepthCoherenceLoss& depth_coherence = {});
 
     void flush_lazy_adam(
         const FusedAdamSettings& fused_adam,

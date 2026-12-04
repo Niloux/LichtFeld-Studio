@@ -22,6 +22,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -322,6 +323,48 @@ namespace lfs::core {
             return true;
         }
 
+        void rotate_spherical_beta_lobes(SplatData& splat_data, const glm::mat3& rotation_local_to_world) {
+            if (!splat_data.has_spherical_beta()) {
+                return;
+            }
+            const int lobes = splat_data.get_sb_lobes();
+            Tensor& sb = splat_data.sb_params();
+            if (lobes <= 0 || !sb.is_valid() || sb.numel() == 0) {
+                return;
+            }
+            const auto orig_device = sb.device();
+            Tensor sb_cpu = (orig_device == Device::CPU ? sb.clone() : sb.cpu()).contiguous();
+            float* data = sb_cpu.ptr<float>();
+            const size_t n = static_cast<size_t>(sb_cpu.size(0));
+            const size_t stride = static_cast<size_t>(lobes * SplatData::SB_PARAMS_PER_LOBE);
+            constexpr float kPi = std::numbers::pi_v<float>;
+            constexpr float kTwoPi = 2.0f * kPi;
+
+            for (size_t i = 0; i < n; ++i) {
+                float* row = data + i * stride;
+                for (int l = 0; l < lobes; ++l) {
+                    const size_t off = static_cast<size_t>(l * SplatData::SB_PARAMS_PER_LOBE);
+                    const float theta = row[off + 3];
+                    const float phi = row[off + 4];
+                    const float st = std::sin(theta);
+                    const glm::vec3 dir(st * std::cos(phi), st * std::sin(phi), std::cos(theta));
+                    const glm::vec3 rot_dir = glm::normalize(rotation_local_to_world * dir);
+                    const float new_theta = std::acos(std::clamp(rot_dir.z, -1.0f, 1.0f));
+                    float new_phi = std::atan2(rot_dir.y, rot_dir.x);
+                    if (new_phi < 0.0f) {
+                        new_phi += kTwoPi;
+                    }
+                    row[off + 3] = new_theta;
+                    row[off + 4] = new_phi;
+                }
+            }
+
+            if (orig_device != Device::CPU) {
+                sb_cpu = sb_cpu.to(orig_device);
+            }
+            sb.copy_from(sb_cpu);
+        }
+
     } // namespace
 
     SplatData& transform(SplatData& splat_data, const glm::mat4& transform_matrix) {
@@ -442,9 +485,11 @@ namespace lfs::core {
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j)
                 changes_sh |= std::abs(rot_mat[i][j] - (i == j ? 1.0f : 0.0f)) > ROTATION_EPS;
-        if (changes_sh && scale.x > 1e-8f && scale.y > 1e-8f && scale.z > 1e-8f &&
-            !rotate_sh_coefficients(splat_data, rot_mat)) {
-            throw std::runtime_error("SH transformation is only supported up to degree 3.");
+        if (changes_sh && scale.x > 1e-8f && scale.y > 1e-8f && scale.z > 1e-8f) {
+            if (!rotate_sh_coefficients(splat_data, rot_mat)) {
+                throw std::runtime_error("SH transformation is only supported up to degree 3.");
+            }
+            rotate_spherical_beta_lobes(splat_data, rot_mat);
         }
 
         // 4. Transform scaling
@@ -663,6 +708,11 @@ namespace lfs::core {
             new_scene_scale);
 
         cropped_splat.set_active_sh_degree(splat_data._active_sh_degree);
+        if (splat_data.has_spherical_beta()) {
+            cropped_splat.set_sb_params(
+                splat_data._sb_params.index_select(0, indices).contiguous(),
+                splat_data._sb_lobes);
+        }
 
         if (splat_data._densification_info.is_valid() && splat_data._densification_info.size(0) == num_points) {
             cropped_splat._densification_info =
@@ -917,6 +967,7 @@ namespace lfs::core {
                 stream);
         }
 
+        const bool has_sb = splat_data.has_spherical_beta();
         splat_data._means = splat_data._means.index_select(0, indices_tensor).contiguous();
         splat_data._sh0 = splat_data._sh0.index_select(0, indices_tensor).contiguous();
         if (shN_selected_canonical.is_valid() && shN_selected_canonical.numel() > 0) {
@@ -930,6 +981,9 @@ namespace lfs::core {
         splat_data._scaling = splat_data._scaling.index_select(0, indices_tensor).contiguous();
         splat_data._rotation = splat_data._rotation.index_select(0, indices_tensor).contiguous();
         splat_data._opacity = splat_data._opacity.index_select(0, indices_tensor).contiguous();
+        if (has_sb) {
+            splat_data._sb_params = splat_data._sb_params.index_select(0, indices_tensor).contiguous();
+        }
         if (splat_data._tensor_allocator) {
             const size_t dest_cap = std::max(static_cast<size_t>(num_required_splat), old_capacity);
             const auto home = [&](Tensor& tensor, std::string_view name) {
@@ -946,6 +1000,9 @@ namespace lfs::core {
             home(splat_data._scaling, "SplatData.scaling");
             home(splat_data._rotation, "SplatData.rotation");
             home(splat_data._opacity, "SplatData.opacity");
+            if (has_sb) {
+                home(splat_data._sb_params, "SplatData.sb_params");
+            }
             if (!sh_value_quant::enabled() && splat_data._shN.is_valid() &&
                 splat_data._shN.dtype() == DataType::Float32) {
                 const auto rest = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
@@ -1183,6 +1240,11 @@ namespace lfs::core {
             splat_data._opacity.index_select(0, indices).contiguous(),
             splat_data._scene_scale);
         result.set_active_sh_degree(splat_data._active_sh_degree);
+        if (splat_data.has_spherical_beta()) {
+            result.set_sb_params(
+                splat_data._sb_params.index_select(0, indices).contiguous(),
+                splat_data._sb_lobes);
+        }
 
         // If the mask keeps every gaussian, preserve the LOD tree unchanged.
         if (count == static_cast<int>(splat_data.size()) && splat_data.lod_tree) {

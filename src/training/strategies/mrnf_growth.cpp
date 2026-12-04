@@ -66,30 +66,6 @@ namespace lfs::training {
         }
     }
 
-    // VCP signal for this window: the window mean error over the active mean, clamped to [0, 1].
-    // Rows the window did not see with an error sit at 0.5, so an unseen row can never rank as
-    // low-error just because the view sampler skipped it.
-    lfs::core::Tensor MRNF::compute_vcp_error_norm() {
-        using namespace lfs::core;
-        const size_t n = static_cast<size_t>(_splat_data->size());
-        if (n == 0 || !_refine_weight_max.is_valid() || _refine_weight_max.numel() != n ||
-            !_splat_data->_densification_info.is_valid() || _splat_data->_densification_info.numel() < 4 * n) {
-            return {};
-        }
-        const size_t active = active_count();
-        const float error_scale = std::max(
-            (_free_mask.is_valid() ? _refine_weight_max.masked_fill(_free_mask.slice(0, 0, n), 0.0f)
-                                   : _refine_weight_max)
-                    .sum_scalar() /
-                static_cast<float>(std::max<size_t>(active, 1)),
-            std::numeric_limits<float>::min());
-        Tensor out = Tensor::empty({n}, Device::CUDA, DataType::Float32);
-        mrnf_strategy::launch_mrnf_vcp_error_norm(_refine_weight_max.ptr<float>(),
-                                                  _splat_data->_densification_info.ptr<float>(), error_scale, n,
-                                                  out.ptr<float>());
-        return out;
-    }
-
     bool MRNF::growth_exchange_active(const int iter) const {
         // Without a finite cap growth always has budget, so there is nothing to exchange.
         return _params && _params->max_cap > 0 && !_topology_frozen &&
@@ -160,10 +136,19 @@ namespace lfs::training {
                                         ? _exchange_window_views
                                         : Tensor::zeros({n}, Device::CUDA);
         reset_exchange_window_outputs();
+        const auto dev = _splat_data->means().device();
+        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
+        const auto make_direct_copy = [&](const Tensor& src) {
+            Tensor dst = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
+            if (n > 0) {
+                dst.copy_from(src);
+            }
+            return dst;
+        };
         if (!_exchange_importance_sum.is_valid()) {
-            _exchange_importance_sum = window_coverage.clone();
-            _exchange_view_count = window_views;
-            _exchange_birth = Tensor::zeros({n}, Device::CUDA);
+            _exchange_importance_sum = make_direct_copy(window_coverage);
+            _exchange_view_count = make_direct_copy(window_views);
+            _exchange_birth = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
             _exchange_windows = 1;
             return;
         }
@@ -173,11 +158,11 @@ namespace lfs::training {
         const float keep = views == 0 ? 0.0f
                                       : std::max(0.0f, 1.0f - static_cast<float>(_params->refine_every) /
                                                                   static_cast<float>(views));
-        _exchange_importance_sum = _exchange_importance_sum.mul(keep).add(window_coverage);
+        _exchange_importance_sum.mul_(keep).add_(window_coverage);
         if (_exchange_view_count.is_valid() && _exchange_view_count.numel() == n) {
-            _exchange_view_count = _exchange_view_count.mul(keep).add(window_views);
+            _exchange_view_count.mul_(keep).add_(window_views);
         } else {
-            _exchange_view_count = window_views;
+            _exchange_view_count = make_direct_copy(window_views);
         }
         ++_exchange_windows;
     }
@@ -223,25 +208,7 @@ namespace lfs::training {
         const Tensor views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n
                                  ? _exchange_view_count
                                  : Tensor::zeros({n}, Device::CUDA);
-        Tensor ranked = _exchange_importance_sum.div(views.clamp_min(exchange_view_floor())).contiguous();
-        const float err_weight = (_vcp_protect_active && _rank_err_norm.is_valid() &&
-                                  _rank_err_norm.numel() == n)
-                                         ? std::clamp(_params->mrnf_vcp_exchange_weight, 0.0f, 1.0f)
-                                         : 0.0f;
-        if (err_weight > 0.0f) {
-            // Normalise the contribution rank before mixing so its scale does not swamp the error
-            // term. The error enters with a positive sign: a high-error splat ranks higher and is
-            // protected, the opposite of the FastGS final prune, because here a victim's slot is
-            // immediately refilled by NEED where the error is.
-            const size_t eligible_count = static_cast<size_t>(eligible.count_nonzero());
-            const float median = mrnf_strategy::launch_kth_largest(
-                ranked.ptr<float>(), eligible.ptr<bool>(), n,
-                std::max<size_t>(1, (eligible_count + 1) / 2));
-            ranked = ranked.div(std::max(median, 1e-12f))
-                         .mul(1.0f - err_weight)
-                         .add(_rank_err_norm.mul(err_weight))
-                         .contiguous();
-        }
+        const Tensor ranked = _exchange_importance_sum.div(views.clamp_min(exchange_view_floor())).contiguous();
         mrnf_strategy::launch_lowest_eligible_rows(
             ranked.ptr<float>(), eligible.ptr<bool>(), n, count, victims.ptr<int64_t>());
         return victims;
@@ -269,11 +236,7 @@ namespace lfs::training {
         Tensor born = _free_mask.is_valid()
                           ? _exchange_free_before_growth.logical_and(_free_mask.slice(0, 0, before).logical_not())
                           : Tensor::zeros_bool({before}, Device::CUDA);
-        const auto extend = [&](Tensor& t) {
-            if (t.is_valid() && n > before) {
-                t = Tensor::cat(std::vector<Tensor>{t, Tensor::zeros({n - before}, Device::CUDA)}, 0);
-            }
-        };
+        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         if (n > before) {
             born = Tensor::cat(std::vector<Tensor>{born, Tensor::ones_bool({n - before}, Device::CUDA)}, 0);
         }
@@ -281,14 +244,14 @@ namespace lfs::training {
             mrnf_strategy::launch_fill_index_mask(
                 split_parents.ptr<int64_t>(), split_parents.numel(), born.ptr<bool>());
         }
-        extend(_exchange_importance_sum);
-        extend(_exchange_view_count);
-        extend(_exchange_birth);
-        _exchange_importance_sum = _exchange_importance_sum.masked_fill(born, 0.0f);
+        extend_splat_vector_with_zeros(_exchange_importance_sum, n, cap);
+        extend_splat_vector_with_zeros(_exchange_view_count, n, cap);
+        extend_splat_vector_with_zeros(_exchange_birth, n, cap);
+        _exchange_importance_sum.masked_fill_(born, 0.0f);
         if (_exchange_view_count.is_valid()) {
-            _exchange_view_count = _exchange_view_count.masked_fill(born, 0.0f);
+            _exchange_view_count.masked_fill_(born, 0.0f);
         }
-        _exchange_birth = _exchange_birth.masked_fill(born, static_cast<float>(_exchange_windows));
+        _exchange_birth.masked_fill_(born, static_cast<float>(_exchange_windows));
         _exchange_free_before_growth = Tensor();
     }
 
@@ -302,8 +265,6 @@ namespace lfs::training {
         _exchange_birth = lfs::core::Tensor();
         reset_exchange_window_outputs();
         _exchange_free_before_growth = lfs::core::Tensor();
-        _rank_err_norm = lfs::core::Tensor();
-        _vcp_protect_active = false;
         _exchange_windows = 0;
     }
 

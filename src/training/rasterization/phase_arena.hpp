@@ -70,6 +70,10 @@ namespace lfs::training {
             };
         }
 
+        [[nodiscard]] size_t available_phase_bytes() const noexcept {
+            return capacity_ > cursor_ ? capacity_ - cursor_ : 0;
+        }
+
         char* retain_prefix(const void* source, size_t size) {
             LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
                                  "rasterizer retained prefix requires the forward phase");

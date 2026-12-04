@@ -56,6 +56,7 @@ set(TENSOR_SOURCES
         nn/models/llmdet_encoder.cpp
         nn/models/llmdet_decoder.cpp
         nn/models/llmdet.cpp
+        nn/models/semantic_mask.cpp
         nn/models/moge2.cpp
         nn/models/sam2.cpp
         nn/models/sam2_video.cpp
@@ -106,6 +107,7 @@ set(CORE_SOURCES
         provenance.cpp
         reactive_store.cpp
         scene.cpp
+        skybox_shell.cpp
         session_breadcrumb.cpp
         uuid.cpp
         splat_simplify.cpp

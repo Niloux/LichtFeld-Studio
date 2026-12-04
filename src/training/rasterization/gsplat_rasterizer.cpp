@@ -158,7 +158,8 @@ namespace lfs::training {
         const core::Tensor& bg_image,
         const core::Tensor& pixel_weights,
         float* median_depth_in,
-        uint32_t cull_margin) {
+        uint32_t cull_margin,
+        bool enable_sb) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -216,6 +217,11 @@ namespace lfs::training {
             const uint32_t sh_degree = static_cast<uint32_t>(gaussian_model.get_active_sh_degree());
             const uint32_t sh_layout_degree =
                 static_cast<uint32_t>(gaussian_model.get_max_sh_degree());
+            const bool sb_active = enable_sb && gaussian_model.has_spherical_beta();
+            const uint32_t sb_lobes =
+                sb_active ? static_cast<uint32_t>(gaussian_model.get_sb_lobes()) : 0u;
+            core::Tensor sb_params =
+                sb_active ? ensure_contiguous(gaussian_model.sb_params_raw()) : core::Tensor{};
 
             // Squeeze opacities if needed
             if (opacities.ndim() == 2 && opacities.shape()[1] == 1) {
@@ -225,7 +231,7 @@ namespace lfs::training {
                 }
             }
 
-            core::pin_operands({&means, &opacities, &scales, &quats, &sh0, &shN});
+            core::pin_operands({&means, &opacities, &scales, &quats, &sh0, &shN, &sb_params});
 
             // Current-stream-first (the caller's guard), tensor stream as
             // fallback — matches the lib-wide rule and the begin_frame stream,
@@ -615,7 +621,8 @@ namespace lfs::training {
             const size_t radii_size = align(C * N * 2 * sizeof(int32_t));
             const size_t means2d_size = align(C * N * 2 * sizeof(float));
             const size_t depths_size = align(C * N * sizeof(float));
-            const size_t dirs_size = (sh_degree > 0) ? align(C * N * 3 * sizeof(float)) : 0;
+            const bool need_dirs = (sh_degree > 0 || sb_active);
+            const size_t dirs_size = need_dirs ? align(C * N * 3 * sizeof(float)) : 0;
             const size_t conics_size = align(C * N * 3 * sizeof(float));
             // The mip filter writes the compensations and, after them, the dilations.
             const size_t compensations_size = calc_compensations ? align(2 * C * N * sizeof(float)) : 0;
@@ -697,7 +704,7 @@ namespace lfs::training {
                 .means2d = means2d_ptr_out,
                 .depths = depths_ptr_out,
                 .colors = colors_ptr_out,
-                .dirs = (sh_degree > 0) ? dirs_ptr_out : nullptr,
+                .dirs = need_dirs ? dirs_ptr_out : nullptr,
                 .conics = conics_ptr_out,
                 .tiles_per_gauss = tiles_per_gauss_ptr,
                 .tile_offsets = tile_offsets_ptr_out,
@@ -749,7 +756,9 @@ namespace lfs::training {
                 median_depth,
                 tile_sub_masks_ptr,
                 cached_unit_rays_ptr,
-                median_ids_ptr);
+                median_ids_ptr,
+                sb_active ? sb_params.ptr<float>() : nullptr,
+                sb_lobes);
             // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
             // never transfer ownership or free on error paths.
 
@@ -828,7 +837,7 @@ namespace lfs::training {
             ctx.means2d_ptr = means2d_ptr_out;
             ctx.depths_ptr = depths_ptr_out;
             ctx.colors_ptr = colors_ptr_out;
-            ctx.dirs_ptr = (sh_degree > 0) ? dirs_ptr_out : nullptr;
+            ctx.dirs_ptr = need_dirs ? dirs_ptr_out : nullptr;
             ctx.tile_offsets_ptr = tile_offsets_ptr_out;
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
@@ -853,6 +862,7 @@ namespace lfs::training {
             ctx.opacities = opacities;
             ctx.sh0 = sh0;
             ctx.shN = shN;
+            ctx.sb_params = sb_params;
 
             // Store camera pointers
             ctx.viewmat_ptr = viewmat_ptr;
@@ -879,6 +889,8 @@ namespace lfs::training {
             ctx.channels = channels;
             ctx.sh_degree = sh_degree;
             ctx.sh_layout_degree = sh_layout_degree;
+            ctx.sb_lobes = sb_lobes;
+            ctx.sb_active = sb_active;
             ctx.image_width = image_width;
             ctx.image_height = image_height;
             ctx.tile_size = tile_size;
@@ -1198,6 +1210,16 @@ namespace lfs::training {
                     dst_shN = shN_grad.ptr<float>();
                 }
             }
+            const float* sb_params_ptr = nullptr;
+            float* dst_sb_params = nullptr;
+            if (ctx.sb_active && ctx.sb_lobes > 0 && ctx.sb_params.is_valid() && ctx.sb_params.numel() > 0) {
+                auto& sb_grad = optimizer.get_grad(ParamType::SbParams);
+                if (sb_grad.is_valid() && sb_grad.numel() > 0) {
+                    sb_grad.set_stream(stream);
+                    sb_params_ptr = ctx.sb_params.ptr<float>();
+                    dst_sb_params = sb_grad.ptr<float>();
+                }
+            }
             std::function<void(const float*, const float*, uint32_t, cudaStream_t)> on_sh_colors_ready;
             if (fuse_shN) {
                 on_sh_colors_ready = [&](const float* v_colors_ptr, const float* dirs_ptr,
@@ -1310,14 +1332,19 @@ namespace lfs::training {
                 ctx.sub_tile_masks ? ctx.isect_keys32_ptr : nullptr,
                 edge_weight_fp16,
                 ctx.tile_order_ptr,
-                extra_depth);
+                extra_depth,
+                sb_params_ptr,
+                ctx.sb_active ? ctx.sb_lobes : 0u,
+                dst_sb_params);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
+            if (densification_rows.weight != nullptr && (pixel_error_map_ptr != nullptr || stage_means)) {
+                gaussian_model._densification_info.set_stream(stream);
+            }
             if (stage_means) {
                 kernels::launch_grad_accumulate(means_grad.ptr<float>(), v_means_ptr, N * 3, stream);
-                gaussian_model._densification_info.set_stream(stream);
                 kernels::launch_grad_norm_accumulate(
                     densification_rows.weight,
                     v_means_ptr,

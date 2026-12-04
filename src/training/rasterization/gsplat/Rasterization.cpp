@@ -8,6 +8,7 @@
 #include "GutProfile.h"
 #include "Intersect.h"
 #include "Ops.h"
+#include "SphericalBeta.h"
 
 #include <cassert>
 #include <cstdio>
@@ -287,7 +288,9 @@ namespace gsplat_lfs {
         float* median_depth,
         const uint32_t* tile_sub_masks,
         const float* cached_unit_rays,
-        int32_t* median_ids) {
+        int32_t* median_ids,
+        const float* sb_params,
+        uint32_t sb_lobes) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -336,12 +339,18 @@ namespace gsplat_lfs {
         {
             GutProfScope prof_sh(GutProfStage::ShGeomFwd, stream);
             if (render_mode == 0 || (render_mode >= 3 && render_mode != 6)) {
-                if (sh_degree > 0) {
+                const bool use_sb = (sb_lobes > 0 && sb_params != nullptr);
+                if (sh_degree > 0 || use_sb) {
                     compute_view_dirs(means, reference, C, N, result.dirs, stream);
                 }
                 spherical_harmonics_streamed_fwd(
-                    sh_degree, sh_layout_degree, sh_degree > 0 ? result.dirs : nullptr,
+                    sh_degree, sh_layout_degree, (sh_degree > 0) ? result.dirs : nullptr,
                     sh0, shN, C, N, result.colors, channels, stream, result.radii);
+                if (use_sb) {
+                    launch_spherical_beta_add_fwd_kernel(
+                        result.dirs, sb_params, result.radii,
+                        sb_lobes, C, N, channels, result.colors, stream);
+                }
             }
             if (channels == 8) {
                 geometry_features_fwd(means, quats, scales, reference, result.colors,
@@ -516,7 +525,10 @@ namespace gsplat_lfs {
         const uint32_t* tile_keys32,
         const bool edge_weight_fp16,
         const int32_t* tile_order,
-        const ExtraDepthBwd& extra_depth) {
+        const ExtraDepthBwd& extra_depth,
+        const float* sb_params,
+        uint32_t sb_lobes,
+        float* v_sb_params) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -606,6 +618,11 @@ namespace gsplat_lfs {
                 spherical_harmonics_streamed_bwd(
                     sh_degree, sh_layout_degree, dirs, v_colors, C, N, channels,
                     v_sh0, v_shN, stream);
+                if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {
+                    launch_spherical_beta_bwd_kernel(
+                        dirs, sb_params, v_colors,
+                        sb_lobes, C, N, channels, v_sb_params, v_means, stream);
+                }
                 if (on_sh_colors_ready) {
                     on_sh_colors_ready(v_colors, dirs, channels, stream);
                 }

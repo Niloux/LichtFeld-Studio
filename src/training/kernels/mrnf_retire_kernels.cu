@@ -9,6 +9,12 @@
 
 namespace lfs::training::mrnf_strategy {
 
+    // Opacity floor for reach-based retirement and keep-covered protection: splats at or above this
+    // opacity are treated as solid surfaces (ranked by pure reach, and eligible for keep-covered
+    // when large and occluded); fainter splats rank by peak / floor and are never spared by
+    // keep-covered so front-floating haze and large translucent veils cannot persist.
+    constexpr float MRNF_RETIRE_REACH_OPACITY_FLOOR = 0.35f;
+
     // A row's reach: clamp(peak / max(sigmoid(raw opacity), 1e-6), 0, 1).
     __device__ __forceinline__ float row_reach(const float peak, const float raw_opacity) {
         const float opacity = fmaxf(1.0f / (1.0f + expf(-raw_opacity)), 1e-6f);
@@ -113,9 +119,10 @@ namespace lfs::training::mrnf_strategy {
         if (idx >= N)
             return;
         // Within the grace: unknown, treated as visible.
+        const float op = 1.0f / (1.0f + expf(-raw_opacities[idx]));
         const float r = renders[idx] >= grace ? row_reach(peak[idx], raw_opacities[idx]) : 1.0f;
         const float largest = fmaxf(fmaxf(log_scales[idx * 3 + 0], log_scales[idx * 3 + 1]), log_scales[idx * 3 + 2]);
-        factor[idx] = r < keep_reach && largest >= log_size_floor ? r : 1.0f;
+        factor[idx] = op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor ? r : 1.0f;
     }
     void launch_mrnf_covered_factor(
         const float* peak,
@@ -140,53 +147,28 @@ namespace lfs::training::mrnf_strategy {
     }
 
     __global__ void mrnf_retire_key_kernel(const float* __restrict__ peak, const float* __restrict__ raw_opacities,
-                                           const float dead_peak, const float* __restrict__ err_norm,
-                                           const float err_weight, const size_t N, float* __restrict__ key) {
+                                           const float dead_peak, const size_t N, float* __restrict__ key) {
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
         const float p = peak[idx];
-        // Dead rows land in [-1, -1 + dead_peak), below every live key, so the error mix never reorders them.
+        // Dead rows land in [-1, -1 + dead_peak), below every live key in [0, 1].
         if (p < dead_peak) {
             key[idx] = p - 1.0f;
             return;
         }
-        const float reach = row_reach(p, raw_opacities[idx]);
-        key[idx] = (err_norm != nullptr && err_weight > 0.0f)
-                       ? (1.0f - err_weight) * reach + err_weight * err_norm[idx]
-                       : reach;
+        const float denom = fmaxf(1.0f / (1.0f + expf(-raw_opacities[idx])), MRNF_RETIRE_REACH_OPACITY_FLOOR);
+        key[idx] = p >= denom ? 1.0f : fminf(fmaxf(p / denom, 0.0f), 1.0f);
     }
-    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, const float dead_peak,
-                                const float* err_norm, const float err_weight, const size_t N,
+    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, const float dead_peak, const size_t N,
                                 float* key, void* stream) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(peak, raw_opacities, dead_peak, err_norm, err_weight,
-                                                          N, key);
+        mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(peak, raw_opacities, dead_peak, N, key);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.retire_key");
-    }
-
-    __global__ void mrnf_vcp_error_norm_kernel(const float* __restrict__ error,
-                                               const float* __restrict__ densification_info,
-                                               const float scale, const size_t N, float* __restrict__ out) {
-        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (idx >= N)
-            return;
-        const float views = densification_info[3 * N + idx];
-        out[idx] = views > 0.0f ? fminf(fmaxf(error[idx] / scale, 0.0f), 1.0f) : 0.5f;
-    }
-    void launch_mrnf_vcp_error_norm(const float* error, const float* densification_info, const float scale,
-                                    const size_t N, float* out, void* stream) {
-        if (N == 0)
-            return;
-        constexpr int threads = 256;
-        const int blocks = static_cast<int>((N + threads - 1) / threads);
-        cudaStream_t s = resolve_stream(stream);
-        mrnf_vcp_error_norm_kernel<<<blocks, threads, 0, s>>>(error, densification_info, scale, N, out);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.vcp_error_norm");
     }
 
 } // namespace lfs::training::mrnf_strategy

@@ -160,6 +160,8 @@ namespace lfs::training {
         lfs::core::param::EvalPixelSet headline = lfs::core::param::EvalPixelSet::Mask;
         PixelSetScores sets;
         std::vector<ViewMetrics> views;
+        // Per-day export scoring uses the diffuse pass when SB lobes are stripped.
+        std::optional<std::vector<ViewMetrics>> diffuse_export_views;
         // With calibration correction, the mean scores after aligning each render onto its photograph; the scores
         // above stay the plain ones.
         std::optional<float> psnr_aligned;
@@ -470,6 +472,12 @@ namespace lfs::training {
         void set_appearance(AppearanceFn fn) { appearance_ = std::move(fn); }
         [[nodiscard]] bool has_appearance() const { return static_cast<bool>(appearance_); }
 
+        // Per-pixel background [3, H, W] of a render of `render_camera` for the view of `reference`; an empty tensor
+        // keeps the solid background.
+        using BackgroundImageFn = std::function<lfs::core::Tensor(const lfs::core::Camera& reference,
+                                                                  const lfs::core::Camera& render_camera)>;
+        void set_background_image(BackgroundImageFn fn) { background_image_ = std::move(fn); }
+
         void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
             _lpips_weights_preparer = std::move(preparer);
             _lpips_metric.reset();
@@ -557,6 +565,7 @@ namespace lfs::training {
         bool _lpips_load_attempted = false;
         std::unique_ptr<MetricsReporter> _reporter;
         AppearanceFn appearance_;
+        BackgroundImageFn background_image_;
         std::optional<EvaluationMesh> _eval_mesh;
         std::shared_ptr<const lfs::io::MaskDirCache> _eval_mask_folder;
         std::optional<EvaluationPoints> _eval_points;

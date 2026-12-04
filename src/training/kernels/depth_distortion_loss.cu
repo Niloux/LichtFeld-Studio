@@ -102,36 +102,18 @@ namespace lfs::training::kernels {
             }
 
             if (dist_weight > 0.0f) {
-                float r2 = 0.0f;
-                float dr2_ds1 = 0.0f;
-                float dr2_ds2 = 0.0f;
-                float dr2_da = 0.0f;
-                if (e >= kDepthDistortionDepthFloor) {
-                    const float inv_s1 = 1.0f / s1;
-                    const float inv_s1_sq = inv_s1 * inv_s1;
-                    const float raw = (s2 * a - s1 * s1) * inv_s1_sq;
-                    if (raw > 1.0e-6f) {
-                        r2 = raw;
-                        dr2_ds2 = a * inv_s1_sq;
-                        dr2_ds1 = -2.0f * s2 * a * inv_s1_sq * inv_s1;
-                        dr2_da = s2 * inv_s1_sq;
-                    }
-                } else {
-                    const float inv_a = 1.0f / a;
-                    const float inv_floor_sq = 1.0f / (kDepthDistortionDepthFloor * kDepthDistortionDepthFloor);
-                    const float var = s2 * inv_a - e * e;
-                    const float raw = var * inv_floor_sq;
-                    if (raw > 1.0e-6f) {
-                        r2 = raw;
-                        dr2_ds2 = inv_a * inv_floor_sq;
-                        dr2_ds1 = -2.0f * e * inv_a * inv_floor_sq;
-                        dr2_da = (2.0f * e * e - s2 * inv_a) * inv_a * inv_floor_sq;
-                    }
-                }
-                if (r2 > 0.0f) {
-                    const float rho = sqrtf(r2 + kDepthDistortionRelEpsilon * kDepthDistortionRelEpsilon);
+                const float inv_a = 1.0f / a;
+                const float var = s2 * inv_a - e * e;
+                const float denom = fmaxf(e, kDepthDistortionDepthFloor);
+                const float inv_denom_sq = 1.0f / (denom * denom);
+                const float raw = var * inv_denom_sq;
+                if (raw > 1.0e-6f) {
+                    const float rho = sqrtf(raw + kDepthDistortionRelEpsilon * kDepthDistortionRelEpsilon);
                     const float g = (dist_weight * inv_pixels) * w *
                                     (0.5f / (rho * (1.0f + rho / kDepthDistortionRelSaturation)));
+                    const float dr2_ds2 = inv_a * inv_denom_sq;
+                    const float dr2_ds1 = -2.0f * e * inv_a * inv_denom_sq;
+                    const float dr2_da = (2.0f * e * e - s2 * inv_a) * inv_a * inv_denom_sq;
                     grad_s1[idx] += g * dr2_ds1;
                     grad_s2[idx] = g * dr2_ds2;
                     grad_alpha[idx] += g * dr2_da;

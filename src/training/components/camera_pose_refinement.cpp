@@ -2,9 +2,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "camera_pose_refinement.hpp"
+#include "background_sh.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
@@ -298,6 +300,10 @@ namespace lfs::training {
 
     lfs::Status CameraPoseRefinement::write_table(const std::filesystem::path& path) const {
         const auto state = offsets_.download();
+        if (path.has_parent_path()) {
+            std::error_code dir_ec;
+            lfs::core::native_fs::create_directories(path.parent_path(), dir_ec);
+        }
         std::ofstream out;
         if (!lfs::core::open_file_for_write(path, std::ios::out | std::ios::binary, out))
             return lfs::Status::failure(pose_error(lfs::ErrorCode::PermissionDenied,
@@ -358,12 +364,20 @@ namespace lfs::training {
         CameraPoseOffsets offsets({std::move(copies)});
         const auto& drawn = offsets.groups().front().drawn;
         losses::PhotometricLoss loss;
+        Tensor skybox_bg;
         for (int k = 0; k < kRefitSteps; ++k) {
             const auto draw = k % drawn.size();
             auto& camera = *drawn[draw];
             const auto& target = targets[draw];
             const auto& weight = weights[draw];
-            auto forward = fast_rasterize_forward(camera, model, background, 0, 0, 0, 0, settings.mip_filter, {},
+            Tensor bg_image;
+            if (settings.skybox &&
+                !(settings.mask_mode == lfs::core::param::MaskMode::None &&
+                  settings.use_alpha_as_mask && camera.has_alpha())) {
+                settings.skybox->render(camera, skybox_bg);
+                bg_image = skybox_bg;
+            }
+            auto forward = fast_rasterize_forward(camera, model, background, 0, 0, 0, 0, settings.mip_filter, bg_image,
                                                   /*render_normal=*/false, /*render_depth=*/false,
                                                   /*dilation_scale=*/1.0f, /*update_screen_share=*/false);
             if (!forward)

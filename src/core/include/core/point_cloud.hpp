@@ -23,9 +23,10 @@ namespace lfs::core {
         bool emit_zero_normals = false;
         Tensor sh0;      // [N, 3, 1] float32
         Tensor shN;      // [N, 3, (sh_degree+1)^2-1] float32
-        Tensor opacity;  // [N, 1] float32
-        Tensor scaling;  // [N, 3] float32
-        Tensor rotation; // [N, 4] float32
+        Tensor opacity;   // [N, 1] float32
+        Tensor scaling;   // [N, 3] float32
+        Tensor rotation;  // [N, 4] float32
+        Tensor sb_params; // [N, sb_lobes * 6] float32 (channel-major when packed for PLY)
 
         // Metadata
         std::vector<std::string> attribute_names;
@@ -60,6 +61,7 @@ namespace lfs::core {
             pc.opacity = opacity.is_valid() ? opacity.to(device) : opacity;
             pc.scaling = scaling.is_valid() ? scaling.to(device) : scaling;
             pc.rotation = rotation.is_valid() ? rotation.to(device) : rotation;
+            pc.sb_params = sb_params.is_valid() ? sb_params.to(device) : sb_params;
             pc.attribute_names = attribute_names;
             return pc;
         }

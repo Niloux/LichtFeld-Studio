@@ -1047,7 +1047,7 @@ namespace lfs::python {
             .value("MODULATION", BackgroundMode::Modulation)
             .value("IMAGE", BackgroundMode::Image)
             .value("RANDOM", BackgroundMode::Random)
-            .value("SKY_SH", BackgroundMode::SkySH);
+            .value("SKYBOX", BackgroundMode::Skybox);
 
         nb::class_<PyOptimizationParams>(m, "OptimizationParams")
             .def(nb::init<>())
@@ -1442,16 +1442,6 @@ namespace lfs::python {
                     modify_params([&v](auto& p) { p.bg_image_path = lfs::core::utf8_to_path(v); });
                 },
                 "Path to background image")
-            .def_prop_rw(
-                "sky_sh_lr",
-                [](PyOptimizationParams& self) { return self.params().sky_sh_lr; },
-                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.sky_sh_lr = v; }); },
-                "Adam learning rate for the learned sky SH background (bg_mode = sky_sh)")
-            .def_prop_rw(
-                "sky_sh_rgb_gain",
-                [](PyOptimizationParams& self) { return self.params().sky_sh_rgb_gain; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.sky_sh_rgb_gain = v; }); },
-                "Enable an optional per-frame RGB gain on the learned sky background")
             .def_prop_rw(
                 "random",
                 [](PyOptimizationParams& self) { return self.params().random; },
